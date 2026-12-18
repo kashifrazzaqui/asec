@@ -1,0 +1,80 @@
+[workspace]
+resolver = "3"
+members = [
+    "libs/secrets-store",
+    "libs/secrets-registry",
+    "libs/secrets-scrubber",
+    "libs/secrets-audit",
+    "libs/secrets-policy",
+    "libs/secrets-proxy",
+    "libs/secrets-mcp",
+    "libs/secrets-daemon",
+    "apps/asec",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.88"
+license = "MIT"
+repository = "https://github.com/kashifrazzaqui/agent-secrets"
+
+[workspace.dependencies]
+# Internal workspace libraries
+secrets-store = { path = "libs/secrets-store" }
+secrets-registry = { path = "libs/secrets-registry" }
+secrets-scrubber = { path = "libs/secrets-scrubber" }
+secrets-audit = { path = "libs/secrets-audit" }
+secrets-policy = { path = "libs/secrets-policy" }
+secrets-proxy = { path = "libs/secrets-proxy" }
+secrets-mcp = { path = "libs/secrets-mcp" }
+secrets-daemon = { path = "libs/secrets-daemon" }
+
+# Async & HTTP/2 + TLS
+tokio = { version = "1", features = ["full"] }
+tokio-util = { version = "0.7", features = ["rt", "io"] }
+axum = { version = "0.8", features = ["http2", "json", "query", "tokio"] }
+hyper = { version = "1", features = ["full"] }
+hyper-util = { version = "0.1", features = ["full"] }
+http = "1"
+http-body-util = "0.1"
+tower = { version = "0.5", features = ["util"] }
+tower-service = "0.3"
+bytes = "1"
+reqwest = { version = "0.13", default-features = false, features = ["rustls", "http2", "json", "query", "form", "stream", "gzip", "brotli", "deflate"] }
+rustls = { version = "0.23", default-features = false, features = ["std", "tls12", "aws_lc_rs", "logging"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["tls12", "aws_lc_rs", "logging"] }
+rustls-pki-types = "1"
+rcgen = { version = "0.14", default-features = false, features = ["pem", "aws_lc_rs", "x509-parser", "zeroize"] }
+webpki-roots = "1"
+
+# MCP (official Rust SDK supporting 2026-07-28 + 2025-11-25)
+rmcp = { version = "3.16", default-features = false, features = ["base64", "macros", "schemars", "server", "transport-io", "transport-streamable-http-server"] }
+schemars = { version = "1", features = ["chrono04"] }
+
+# Security, crypto, file watching, serialization
+secrecy = "0.10"
+zeroize = { version = "1.8", features = ["derive"] }
+hmac = "0.12"
+sha2 = "0.10"
+hex = "0.4"
+base64 = "0.22"
+rand = "0.9"
+notify = { version = "9.0", default-features = false, features = ["macos_kqueue"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+toml = "0.8"
+url = "2"
+urlencoding = "2"
+chrono = { version = "0.4", features = ["serde"] }
+uuid = { version = "1", features = ["v4"] }
+glob = "0.3"
+thiserror = "2"
+anyhow = "1"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+clap = { version = "4", features = ["derive"] }
+libc = "0.2"
+tempfile = "3"
+futures = "0.3"
+async-trait = "0.1"

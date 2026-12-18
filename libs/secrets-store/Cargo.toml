@@ -1,0 +1,18 @@
+[package]
+name = "secrets-store"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+secrecy.workspace = true
+zeroize.workspace = true
+sha2.workspace = true
+hex.workspace = true
+notify.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
