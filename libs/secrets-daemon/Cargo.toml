@@ -1,0 +1,45 @@
+[package]
+name = "secrets-daemon"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+secrets-store.workspace = true
+secrets-registry.workspace = true
+secrets-scrubber.workspace = true
+secrets-audit.workspace = true
+secrets-policy.workspace = true
+secrets-proxy.workspace = true
+secrets-mcp.workspace = true
+
+tokio.workspace = true
+tokio-util.workspace = true
+axum.workspace = true
+hyper.workspace = true
+hyper-util.workspace = true
+http.workspace = true
+http-body-util.workspace = true
+tower.workspace = true
+tower-service.workspace = true
+bytes.workspace = true
+secrecy.workspace = true
+rand.workspace = true
+hex.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+schemars.workspace = true
+chrono.workspace = true
+thiserror.workspace = true
+anyhow.workspace = true
+tracing.workspace = true
+libc.workspace = true
+async-trait.workspace = true
+futures.workspace = true
+notify.workspace = true
+tempfile.workspace = true
+
+[dev-dependencies]
+reqwest.workspace = true
+rmcp.workspace = true

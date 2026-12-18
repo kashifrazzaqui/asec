@@ -1,0 +1,223 @@
+use std::time::Instant;
+
+use bytes::Bytes;
+use futures::StreamExt;
+use http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode};
+use secrets_audit::{AuditDecision, AuditLog, NewAuditEvent};
+use secrets_policy::evaluate_http;
+use secrets_registry::{AccessMode, LeaseRecord, SecretMeta};
+use secrets_scrubber::Scrubber;
+use secrets_store::SecretStore;
+use url::Url;
+
+use crate::ProxyError;
+use crate::broker::{CallerContext, apply_injection, build_safe_http_client};
+
+/// Headers stripped before forwarding upstream on reverse-proxy requests.
+const STRIP_REQUEST_HEADERS: &[&str] = &[
+    "host",
+    "connection",
+    "keep-alive",
+    "proxy-authenticate",
+    "proxy-authorization",
+    "te",
+    "trailer",
+    "transfer-encoding",
+    "upgrade",
+    "content-length",
+    // Strip broker session auth / dummy SDK auth before injecting real credential.
+    "authorization",
+    "x-agent-secrets-token",
+];
+
+const STRIP_RESPONSE_HEADERS: &[&str] = &[
+    "connection",
+    "keep-alive",
+    "transfer-encoding",
+    "content-length",
+];
+
+pub struct ReverseProxyOutcome {
+    pub status: StatusCode,
+    pub headers: HeaderMap,
+    pub body_stream: futures::stream::BoxStream<'static, Result<Bytes, std::io::Error>>,
+    pub warning: Option<String>,
+}
+
+/// Forwards a reverse-proxy call (`/v1/proxy/{secret_id}/{tail_path}?{query}`) upstream over
+/// HTTP/2+HTTP/1.1 with real credentials injected and SSE/streaming chunks scrubbed on the fly.
+#[allow(clippy::too_many_arguments)]
+pub async fn forward_reverse_proxy(
+    meta: &SecretMeta,
+    method: Method,
+    tail_path: &str,
+    raw_query: Option<&str>,
+    incoming_headers: &HeaderMap,
+    mut body_bytes: Vec<u8>,
+    store: &SecretStore,
+    scrubber: Scrubber,
+    audit: &AuditLog,
+    lease: Option<&LeaseRecord>,
+    panic_locked: bool,
+    caller: &CallerContext,
+    extra_ca_pem: Option<&[u8]>,
+) -> Result<ReverseProxyOutcome, ProxyError> {
+    let started = Instant::now();
+    let base = meta
+        .binding
+        .base_url
+        .clone()
+        .or_else(|| {
+            meta.binding
+                .allowed_hosts
+                .first()
+                .map(|h| format!("https://{}", h.trim_start_matches("*.")))
+        })
+        .ok_or_else(|| {
+            ProxyError::PolicyDenied(format!(
+                "secret '{}' has neither base_url nor allowed_hosts configured for reverse proxy",
+                meta.id
+            ))
+        })?;
+
+    let trimmed_base = base.trim_end_matches('/');
+    let trimmed_tail = tail_path.trim_start_matches('/');
+    let mut full_url = if trimmed_tail.is_empty() {
+        trimmed_base.to_string()
+    } else {
+        format!("{trimmed_base}/{trimmed_tail}")
+    };
+    if let Some(q) = raw_query.filter(|q| !q.is_empty()) {
+        full_url.push('?');
+        full_url.push_str(q);
+    }
+
+    let mut target_url = Url::parse(&full_url)
+        .map_err(|e| ProxyError::InvalidRequest(format!("invalid proxy target URL: {e}")))?;
+    let host = target_url
+        .host_str()
+        .ok_or_else(|| ProxyError::InvalidRequest("proxy target missing host".into()))?
+        .to_string();
+    let path = target_url.path().to_string();
+
+    let decision = evaluate_http(
+        meta,
+        lease,
+        panic_locked,
+        AccessMode::ReverseProxy,
+        &host,
+        method.as_str(),
+        &path,
+    );
+    if !decision.allowed {
+        let _ = audit.record(NewAuditEvent {
+            session_id: caller.session_id.clone(),
+            caller: caller.caller.clone(),
+            pid: caller.pid,
+            secret_id: Some(meta.id.clone()),
+            action: "reverse_proxy".into(),
+            target_host: Some(host),
+            method: Some(method.to_string()),
+            path: Some(path),
+            decision: AuditDecision::Deny,
+            reason: decision.reason.clone(),
+            status_code: None,
+            scrubbed_count: 0,
+            latency_ms: started.elapsed().as_millis() as u64,
+        });
+        return Err(ProxyError::PolicyDenied(decision.reason));
+    }
+
+    let secret = store
+        .get(&meta.id)
+        .ok_or_else(|| ProxyError::SecretNotFound(meta.id.clone()))?;
+
+    let mut out_headers = HeaderMap::new();
+    for (k, v) in incoming_headers {
+        let lower = k.as_str().to_ascii_lowercase();
+        if STRIP_REQUEST_HEADERS.contains(&lower.as_str()) {
+            continue;
+        }
+        out_headers.insert(k.clone(), v.clone());
+    }
+
+    apply_injection(
+        &meta.binding.injection,
+        &secret,
+        store,
+        &mut target_url,
+        &mut out_headers,
+        &mut body_bytes,
+    )?;
+
+    let client = build_safe_http_client(Some(host.clone()), 120, extra_ca_pem)?;
+    let mut req_builder = client
+        .request(method.clone(), target_url)
+        .headers(out_headers);
+    if !body_bytes.is_empty() {
+        req_builder = req_builder.body(body_bytes);
+    }
+
+    let upstream_resp = req_builder
+        .send()
+        .await
+        .map_err(|e| ProxyError::Upstream(scrubber.scrub_text(&e.to_string()).text))?;
+
+    let status = upstream_resp.status();
+    let mut resp_headers = HeaderMap::new();
+    let mut header_scrubs = 0usize;
+    for (k, v) in upstream_resp.headers() {
+        let lower = k.as_str().to_ascii_lowercase();
+        if STRIP_RESPONSE_HEADERS.contains(&lower.as_str()) {
+            continue;
+        }
+        if let Ok(s) = v.to_str() {
+            let scrubbed = scrubber.scrub_text(s);
+            header_scrubs += scrubbed.count;
+            if let Ok(hv) = HeaderValue::from_str(&scrubbed.text) {
+                resp_headers.insert(k.clone(), hv);
+            }
+        } else {
+            resp_headers.insert(k.clone(), v.clone());
+        }
+    }
+    if let Some(ref warn) = decision.warning
+        && let Ok(hv) = HeaderValue::from_str(warn)
+    {
+        resp_headers.insert(HeaderName::from_static("x-agent-secrets-warning"), hv);
+    }
+
+    let _ = audit.record(NewAuditEvent {
+        session_id: caller.session_id.clone(),
+        caller: caller.caller.clone(),
+        pid: caller.pid,
+        secret_id: Some(meta.id.clone()),
+        action: "reverse_proxy".into(),
+        target_host: Some(host),
+        method: Some(method.to_string()),
+        path: Some(path),
+        decision: AuditDecision::Allow,
+        reason: decision.reason,
+        status_code: Some(status.as_u16()),
+        scrubbed_count: header_scrubs,
+        latency_ms: started.elapsed().as_millis() as u64,
+    });
+
+    // Stream chunks back while scrubbing each chunk so SSE/chunked responses stay responsive.
+    let byte_stream = upstream_resp
+        .bytes_stream()
+        .map(move |chunk_res| match chunk_res {
+            Ok(bytes) => {
+                let (cleaned, _) = scrubber.scrub_bytes(&bytes);
+                Ok(Bytes::from(cleaned))
+            }
+            Err(err) => Err(std::io::Error::other(err.to_string())),
+        });
+
+    Ok(ReverseProxyOutcome {
+        status,
+        headers: resp_headers,
+        body_stream: Box::pin(byte_stream),
+        warning: decision.warning,
+    })
+}

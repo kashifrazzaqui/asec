@@ -1,0 +1,46 @@
+[package]
+name = "asec"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "asec"
+path = "src/bin/asec.rs"
+
+[[bin]]
+name = "agent-secrets"
+path = "src/bin/agent-secrets.rs"
+
+[dependencies]
+secrets-store.workspace = true
+secrets-registry.workspace = true
+secrets-scrubber.workspace = true
+secrets-audit.workspace = true
+secrets-policy.workspace = true
+secrets-proxy.workspace = true
+secrets-mcp.workspace = true
+secrets-daemon.workspace = true
+
+tokio.workspace = true
+tokio-util.workspace = true
+axum.workspace = true
+clap.workspace = true
+anyhow.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+secrecy.workspace = true
+libc.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+reqwest.workspace = true
+http.workspace = true
+hyper.workspace = true
+hyper-util.workspace = true
+http-body-util.workspace = true
+bytes.workspace = true
+tokio-rustls.workspace = true

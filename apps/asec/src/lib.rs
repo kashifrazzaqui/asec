@@ -1,0 +1,1548 @@
+use std::collections::BTreeMap;
+use std::io::{self, BufRead, Read, Write};
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::sync::Arc;
+
+use clap::{Args, Parser, Subcommand, ValueEnum};
+use secrets_daemon::lifecycle::{install_launchd_agent, uninstall_launchd_agent};
+use secrets_daemon::server::{
+    CreateLeaseRequest, RotateSecretRequest, UpdatePolicyRequest, UpsertSecretRequest, start_daemon,
+};
+use secrets_daemon::{DaemonClient, DaemonPaths, DaemonState};
+use secrets_mcp::{SecretListFilter, build_streamable_http_service, serve_stdio};
+use secrets_proxy::broker::{BrokerHttpRequest, ExtraSecretBinding};
+use secrets_proxy::exec::ExecRequest;
+use secrets_proxy::render::render_to_ephemeral_file;
+use secrets_proxy::sign::{SignAlgorithm, SignatureEncoding};
+use secrets_registry::{ExecMode, ExecProfile, InjectionSpec, Registry, SecretStatus};
+use secrets_scrubber::Scrubber;
+use secrets_store::SecretStore;
+use tokio_util::sync::CancellationToken;
+
+#[derive(Parser, Debug)]
+#[command(
+    name = "asec",
+    bin_name = "asec",
+    version,
+    about = "Safe local secret broker (CLI, HTTP/2 API, Reverse/MITM Proxy, and MCP 2026-07-28) backed by ~/.secrets"
+)]
+pub struct Cli {
+    #[command(subcommand)]
+    pub command: Commands,
+}
+
+#[derive(Subcommand, Debug)]
+pub enum Commands {
+    /// List available secret IDs and non-secret metadata
+    List {
+        #[arg(long)]
+        tag: Option<String>,
+        #[arg(long)]
+        project: Option<String>,
+        #[arg(long)]
+        query: Option<String>,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Show metadata, allowed hosts, injection style, and lifecycle status for a key
+    Describe {
+        key: String,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Search secret metadata by keyword
+    Search {
+        query: String,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Make a blind authenticated HTTP request through the local broker
+    Http {
+        key: String,
+        method: String,
+        url: String,
+        /// Extra request headers (`Name: Value`)
+        #[arg(short = 'H', long = "header")]
+        headers: Vec<String>,
+        /// Extra query params (`k=v`)
+        #[arg(short = 'q', long = "query")]
+        query: Vec<String>,
+        /// Request body (prefix with @file to read from file, or `-` for stdin)
+        #[arg(short = 'd', long = "data")]
+        data: Option<String>,
+        /// Override injection style (bearer | header:NAME[:PREFIX] | basic:USER | query:PARAM | json:PATH | form:FIELD | hmac:HEADER[:sha256])
+        #[arg(long)]
+        inject: Option<String>,
+        /// Additional secret bindings (`KEY` or `KEY=INJECT_SPEC`)
+        #[arg(long = "extra")]
+        extra: Vec<String>,
+        #[arg(long)]
+        timeout: Option<u64>,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Execute a command with discreet scoped secret injection and output scrubbing
+    Exec {
+        /// Secret ID(s) to inject (can be repeated)
+        #[arg(short = 's', long = "secret")]
+        secrets: Vec<String>,
+        /// Named profile from registry.toml
+        #[arg(long)]
+        profile: Option<String>,
+        /// Injection mode: auto (proxy for HTTP keys), proxy, env, file, fd
+        #[arg(long, value_enum, default_value = "auto")]
+        mode: CliExecMode,
+        #[arg(long)]
+        timeout: Option<u64>,
+        /// Command and arguments after `--`
+        #[arg(last = true, required = true)]
+        command: Vec<String>,
+    },
+    /// Render a `{{secret:KEY}}` template into an ephemeral 0600 file and run a command
+    Render {
+        #[arg(long = "in")]
+        input: PathBuf,
+        /// Env var name that receives the ephemeral rendered file path
+        #[arg(long = "as-env")]
+        as_env: String,
+        #[arg(last = true, required = true)]
+        command: Vec<String>,
+    },
+    /// Compute a blind HMAC or HS256 JWT signature without revealing the signing secret
+    Sign {
+        key: String,
+        #[arg(long, value_enum, default_value = "hmac-sha256")]
+        alg: CliSignAlg,
+        #[arg(long, value_enum, default_value = "hex")]
+        enc: CliSignEnc,
+        /// Payload string (reads stdin when omitted)
+        #[arg(short = 'd', long = "data")]
+        data: Option<String>,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Run configured healthcheck endpoint(s) blindly to verify key validity
+    Check {
+        key: Option<String>,
+        #[arg(long)]
+        all: bool,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Print safe placeholder `export` commands + proxy env vars for interactive shell/SDK use
+    Env {
+        #[arg(short = 's', long = "secret", required = true)]
+        secrets: Vec<String>,
+    },
+    /// Start the MCP 2026-07-28 server (stdio or standalone Streamable HTTP)
+    Mcp {
+        #[command(subcommand)]
+        action: McpCommands,
+    },
+    /// Manage the always-on background daemon
+    Daemon {
+        #[command(subcommand)]
+        action: DaemonCommands,
+    },
+    /// Import ~/.secrets and auto-infer providers, hosts, and injection schemes
+    Import {
+        #[arg(long)]
+        dry_run: bool,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Add a new secret to ~/.secrets (value read from hidden prompt or --stdin, never CLI args)
+    Add {
+        key: String,
+        #[arg(long)]
+        host: Option<String>,
+        #[arg(long)]
+        inject: Option<String>,
+        #[arg(long)]
+        desc: Option<String>,
+        #[arg(long = "tag")]
+        tags: Vec<String>,
+        #[arg(long = "project")]
+        projects: Vec<String>,
+        #[arg(long)]
+        stdin: bool,
+    },
+    /// Update an existing secret's value (hidden prompt or --stdin)
+    Set {
+        key: String,
+        #[arg(long)]
+        stdin: bool,
+    },
+    /// Rotate a key with optional pre-commit healthcheck and rollback slot
+    Rotate {
+        key: String,
+        #[arg(long)]
+        skip_check: bool,
+        #[arg(long)]
+        stdin: bool,
+    },
+    /// Roll back a recently rotated secret to its previous value
+    Rollback { key: String },
+    /// Disable a secret (blocks all agent access until re-enabled)
+    Disable { key: String },
+    /// Re-enable a disabled secret
+    Enable { key: String },
+    /// Mark a secret deprecated with an optional replacement key ID
+    Deprecate {
+        key: String,
+        #[arg(long)]
+        replaced_by: Option<String>,
+    },
+    /// Revoke a secret and immediately invalidate active leases referencing it
+    Revoke { key: String },
+    /// Remove a secret from ~/.secrets and registry.toml
+    Rm { key: String },
+    /// Edit metadata in registry.toml
+    Meta {
+        #[command(subcommand)]
+        action: MetaCommands,
+    },
+    /// Manage host, method, path, and exec policies
+    Policy {
+        #[command(subcommand)]
+        action: PolicyCommands,
+    },
+    /// Manage reusable `exec` profiles
+    Profile {
+        #[command(subcommand)]
+        action: ProfileCommands,
+    },
+    /// Manage short-lived scoped agent session leases
+    Lease {
+        #[command(subcommand)]
+        action: LeaseCommands,
+    },
+    /// Emergency killswitch: revoke all active leases & placeholders and lock daemon
+    Panic,
+    /// Unlock daemon after `panic`
+    Unpanic,
+    /// Inspect or verify the hash-chained sanitized audit log
+    Audit {
+        #[arg(long, default_value_t = 30)]
+        tail: usize,
+        #[arg(long)]
+        secret: Option<String>,
+        #[arg(long)]
+        denied: bool,
+        #[arg(long)]
+        verify: bool,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Check ~/.secrets permissions, missing policies, expiring keys, audit integrity, and harness guardrails
+    Doctor {
+        /// Print drop-in deny rules for Claude Code / Codex / Cursor harnesses
+        #[arg(long)]
+        harden_harnesses: bool,
+    },
+    /// Scan a directory for accidental leaks of any key stored in ~/.secrets
+    Scan {
+        #[arg(default_value = ".")]
+        path: PathBuf,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Run a command inside an optional macOS Seatbelt sandbox that blocks direct reads of ~/.secrets
+    Sandbox {
+        #[arg(last = true, required = true)]
+        command: Vec<String>,
+    },
+    /// Break-glass human-only reveal via Admin Unix socket (disabled on MCP & agent HTTP API)
+    Reveal {
+        key: String,
+        #[arg(long)]
+        confirm: bool,
+        #[arg(long)]
+        clipboard: bool,
+    },
+    /// Native `git` credential helper (`git config credential.helper 'asec git-credential'`)
+    GitCredential { action: String },
+}
+
+#[derive(Subcommand, Debug)]
+pub enum McpCommands {
+    Serve {
+        #[arg(long, value_enum, default_value = "stdio")]
+        transport: McpTransport,
+        #[arg(long, default_value_t = 8767)]
+        port: u16,
+    },
+}
+
+#[derive(ValueEnum, Clone, Copy, Debug)]
+pub enum McpTransport {
+    Stdio,
+    Http,
+}
+
+#[derive(Subcommand, Debug)]
+pub enum DaemonCommands {
+    /// Run the daemon in the foreground (used by auto-start and launchd)
+    Run,
+    /// Start the daemon in the background if not already running
+    Start,
+    /// Stop the running background daemon cleanly
+    Stop,
+    /// Restart the background daemon
+    Restart,
+    /// Print live daemon status, ports, PID, and endpoints
+    Status {
+        #[arg(long)]
+        json: bool,
+    },
+    /// Install a macOS LaunchAgent so the daemon stays running from login onward
+    Install,
+    /// Remove the macOS LaunchAgent
+    Uninstall,
+    /// Print recent lines from the daemon log
+    Logs {
+        #[arg(short = 'n', long, default_value_t = 50)]
+        lines: usize,
+    },
+}
+
+#[derive(Subcommand, Debug)]
+pub enum MetaCommands {
+    /// Open registry.toml in $EDITOR and hot-reload the daemon on exit
+    Edit,
+}
+
+#[derive(Subcommand, Debug)]
+pub enum PolicyCommands {
+    /// Add an allowed upstream host (exact or `*.domain.tld`) for a secret
+    AllowHost { key: String, host: String },
+    /// Update policy fields for a secret
+    Set(Box<PolicySetArgs>),
+}
+
+#[derive(Args, Debug)]
+pub struct PolicySetArgs {
+    pub key: String,
+    #[arg(long)]
+    pub hosts: Option<String>,
+    #[arg(long)]
+    pub methods: Option<String>,
+    #[arg(long)]
+    pub paths: Option<String>,
+    #[arg(long)]
+    pub base_url: Option<String>,
+    #[arg(long)]
+    pub inject: Option<String>,
+    #[arg(long)]
+    pub allow_raw_exec: Option<bool>,
+    #[arg(long)]
+    pub allowed_commands: Option<String>,
+    #[arg(long)]
+    pub desc: Option<String>,
+    #[arg(long)]
+    pub tags: Option<String>,
+    #[arg(long)]
+    pub projects: Option<String>,
+    #[arg(long)]
+    pub rotation_days: Option<u32>,
+}
+
+#[derive(Subcommand, Debug)]
+pub enum ProfileCommands {
+    List {
+        #[arg(long)]
+        json: bool,
+    },
+    Add {
+        name: String,
+        #[arg(short = 's', long = "secret", required = true)]
+        secrets: Vec<String>,
+        #[arg(long, value_enum, default_value = "auto")]
+        mode: CliExecMode,
+        #[arg(long, default_value = "")]
+        desc: String,
+        #[arg(long)]
+        allowed_commands: Option<String>,
+    },
+    Rm {
+        name: String,
+    },
+}
+
+#[derive(Subcommand, Debug)]
+pub enum LeaseCommands {
+    Create {
+        #[arg(long)]
+        caller: String,
+        #[arg(long)]
+        project: Option<String>,
+        #[arg(short = 's', long = "secret")]
+        secrets: Vec<String>,
+        /// Lease TTL (e.g. `30m`, `2h`, `1d`, or seconds)
+        #[arg(long, default_value = "2h")]
+        ttl: String,
+        #[arg(long)]
+        json: bool,
+    },
+    List {
+        #[arg(long)]
+        json: bool,
+    },
+    Revoke {
+        id: String,
+    },
+}
+
+#[derive(ValueEnum, Clone, Copy, Debug)]
+pub enum CliExecMode {
+    Auto,
+    Proxy,
+    Env,
+    File,
+    Fd,
+}
+
+impl From<CliExecMode> for ExecMode {
+    fn from(value: CliExecMode) -> Self {
+        match value {
+            CliExecMode::Auto => ExecMode::Auto,
+            CliExecMode::Proxy => ExecMode::Proxy,
+            CliExecMode::Env => ExecMode::Env,
+            CliExecMode::File => ExecMode::File,
+            CliExecMode::Fd => ExecMode::Fd,
+        }
+    }
+}
+
+#[derive(ValueEnum, Clone, Copy, Debug)]
+pub enum CliSignAlg {
+    HmacSha256,
+    HmacSha512,
+    JwtHs256,
+}
+
+impl From<CliSignAlg> for SignAlgorithm {
+    fn from(value: CliSignAlg) -> Self {
+        match value {
+            CliSignAlg::HmacSha256 => SignAlgorithm::HmacSha256,
+            CliSignAlg::HmacSha512 => SignAlgorithm::HmacSha512,
+            CliSignAlg::JwtHs256 => SignAlgorithm::JwtHs256,
+        }
+    }
+}
+
+#[derive(ValueEnum, Clone, Copy, Debug)]
+pub enum CliSignEnc {
+    Hex,
+    Base64,
+    Base64Url,
+}
+
+impl From<CliSignEnc> for SignatureEncoding {
+    fn from(value: CliSignEnc) -> Self {
+        match value {
+            CliSignEnc::Hex => SignatureEncoding::Hex,
+            CliSignEnc::Base64 => SignatureEncoding::Base64,
+            CliSignEnc::Base64Url => SignatureEncoding::Base64Url,
+        }
+    }
+}
+
+pub async fn run_cli() -> anyhow::Result<()> {
+    let cli = Cli::parse();
+    let paths = DaemonPaths::from_env();
+    let exe = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("asec"));
+
+    // Route all tracing output to stderr so stdout stays pure for JSON / MCP stdio.
+    let _ = tracing_subscriber::fmt()
+        .with_writer(io::stderr)
+        .with_env_filter(
+            tracing_subscriber::EnvFilter::try_from_default_env()
+                .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("warn")),
+        )
+        .try_init();
+
+    let client = DaemonClient::new(paths.clone(), exe.clone());
+
+    match cli.command {
+        Commands::Daemon { action } => handle_daemon(action, paths, exe, client).await,
+        Commands::Mcp { action } => handle_mcp(action, client).await,
+        Commands::List {
+            tag,
+            project,
+            query,
+            json,
+        } => {
+            let items = client
+                .list_secrets(&SecretListFilter {
+                    tag,
+                    project,
+                    query,
+                })
+                .await?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&items)?);
+            } else if items.is_empty() {
+                println!("No secrets found. Run `asec import` or `asec add <KEY>`.");
+            } else {
+                println!(
+                    "{:<32} {:<14} {:<10} {:<28} INJECTION",
+                    "KEY", "PROVIDER", "STATUS", "ALLOWED HOSTS"
+                );
+                for m in items {
+                    let hosts = if m.binding.allowed_hosts.is_empty() {
+                        "(none)".to_string()
+                    } else {
+                        m.binding.allowed_hosts.join(",")
+                    };
+                    println!(
+                        "{:<32} {:<14} {:<10} {:<28} {:?}",
+                        m.id,
+                        m.provider,
+                        format!("{:?}", m.lifecycle.status).to_lowercase(),
+                        hosts,
+                        m.binding.injection
+                    );
+                }
+            }
+            Ok(())
+        }
+        Commands::Describe { key, json } => {
+            let meta = client.describe_secret(&key).await?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&meta)?);
+            } else {
+                println!("ID:            {}", meta.id);
+                println!("Provider:      {}", meta.provider);
+                println!("Description:   {}", meta.description);
+                println!(
+                    "Status:        {:?} (v{})",
+                    meta.lifecycle.status, meta.lifecycle.version
+                );
+                println!("Sensitivity:   {:?}", meta.sensitivity);
+                println!("Allowed Hosts: {}", meta.binding.allowed_hosts.join(", "));
+                println!(
+                    "Base URL:      {}",
+                    meta.binding.base_url.as_deref().unwrap_or("(none)")
+                );
+                println!("Injection:     {:?}", meta.binding.injection);
+                println!("Raw Exec:      {}", meta.binding.allow_raw_exec);
+                if !meta.tags.is_empty() {
+                    println!("Tags:          {}", meta.tags.join(", "));
+                }
+                if let Some(ref hc) = meta.healthcheck {
+                    println!("Healthcheck:   {} {}", hc.method, hc.url);
+                }
+            }
+            Ok(())
+        }
+        Commands::Search { query, json } => {
+            let items = client
+                .list_secrets(&SecretListFilter {
+                    query: Some(query),
+                    ..Default::default()
+                })
+                .await?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&items)?);
+            } else {
+                for m in items {
+                    println!("{} [{}] — {}", m.id, m.provider, m.description);
+                }
+            }
+            Ok(())
+        }
+        Commands::Http {
+            key,
+            method,
+            url,
+            headers,
+            query,
+            data,
+            inject,
+            extra,
+            timeout,
+            json,
+        } => {
+            let mut hmap = BTreeMap::new();
+            for h in headers {
+                let (k, v) = h.split_once(':').ok_or_else(|| {
+                    anyhow::anyhow!("invalid header '{h}': expected 'Name: Value'")
+                })?;
+                hmap.insert(k.trim().to_string(), v.trim().to_string());
+            }
+            let mut qmap = BTreeMap::new();
+            for q in query {
+                let (k, v) = q
+                    .split_once('=')
+                    .ok_or_else(|| anyhow::anyhow!("invalid query '{q}': expected 'k=v'"))?;
+                qmap.insert(k.to_string(), v.to_string());
+            }
+            let body = match data {
+                Some(ref d) if d == "-" => {
+                    let mut buf = String::new();
+                    io::stdin().read_to_string(&mut buf)?;
+                    Some(buf)
+                }
+                Some(ref d) if d.starts_with('@') => Some(std::fs::read_to_string(&d[1..])?),
+                other => other,
+            };
+            let inject_override = match inject {
+                Some(ref s) => Some(InjectionSpec::parse_compact(s)?),
+                None => None,
+            };
+            let mut extra_secrets = Vec::new();
+            for e in extra {
+                if let Some((sid, spec_str)) = e.split_once('=') {
+                    extra_secrets.push(ExtraSecretBinding {
+                        secret_id: sid.to_string(),
+                        inject: Some(InjectionSpec::parse_compact(spec_str)?),
+                    });
+                } else {
+                    extra_secrets.push(ExtraSecretBinding {
+                        secret_id: e,
+                        inject: None,
+                    });
+                }
+            }
+
+            let resp = client
+                .http_request(&BrokerHttpRequest {
+                    secret_id: key,
+                    extra_secrets,
+                    method,
+                    url,
+                    headers: hmap,
+                    query: qmap,
+                    body,
+                    inject_override,
+                    timeout_secs: timeout,
+                })
+                .await?;
+
+            if let Some(ref w) = resp.warning {
+                eprintln!("warning: {w}");
+            }
+            if json {
+                println!("{}", serde_json::to_string_pretty(&resp)?);
+            } else {
+                print!("{}", resp.body);
+                if !resp.body.ends_with('\n') {
+                    println!();
+                }
+                if resp.scrubbed_count > 0 {
+                    eprintln!(
+                        "[asec] scrubbed {} secret occurrence(s)",
+                        resp.scrubbed_count
+                    );
+                }
+            }
+            if resp.status >= 400 {
+                std::process::exit(1);
+            }
+            Ok(())
+        }
+        Commands::Exec {
+            mut secrets,
+            profile,
+            mode,
+            timeout,
+            command,
+        } => {
+            let mut env_map = BTreeMap::new();
+            let mut effective_mode: ExecMode = mode.into();
+
+            if let Some(prof_name) = profile {
+                let profiles = client.list_profiles().await?;
+                let prof = profiles
+                    .into_iter()
+                    .find(|p| p.name == prof_name)
+                    .ok_or_else(|| anyhow::anyhow!("profile '{prof_name}' not found"))?;
+                for s in prof.secrets {
+                    if !secrets.contains(&s) {
+                        secrets.push(s);
+                    }
+                }
+                env_map = prof.env_map;
+                if matches!(mode, CliExecMode::Auto) {
+                    effective_mode = prof.mode;
+                }
+            }
+
+            let resp = client
+                .exec(&ExecRequest {
+                    secrets,
+                    env_map,
+                    mode: effective_mode,
+                    command,
+                    cwd: std::env::current_dir()
+                        .ok()
+                        .map(|p| p.to_string_lossy().into_owned()),
+                    stdin: None,
+                    timeout_secs: timeout,
+                })
+                .await?;
+
+            for w in &resp.warnings {
+                eprintln!("warning: {w}");
+            }
+            io::stdout().write_all(resp.stdout.as_bytes())?;
+            io::stderr().write_all(resp.stderr.as_bytes())?;
+            if resp.exit_code != 0 {
+                std::process::exit(resp.exit_code);
+            }
+            Ok(())
+        }
+        Commands::Render {
+            input,
+            as_env,
+            command,
+        } => {
+            // Ensure daemon is synced, render locally to an ephemeral 0600 temp file, run child,
+            // scrub output, and unlink temp file immediately on drop.
+            let _ = client.ensure_started().await?;
+            let store = SecretStore::load(&paths.secrets_file)?;
+            let reg = Registry::load(&paths.registry_file)?;
+            let scrubber = Scrubber::from_secrets(&store.all_for_scrubbing());
+            let (tmp, _keys) =
+                render_to_ephemeral_file(&input, &reg.data.secrets, &store, None, false)?;
+
+            let output = Command::new(&command[0])
+                .args(&command[1..])
+                .env(&as_env, tmp.path())
+                .output()?;
+            drop(tmp);
+
+            let out = scrubber.scrub_text(&String::from_utf8_lossy(&output.stdout));
+            let err = scrubber.scrub_text(&String::from_utf8_lossy(&output.stderr));
+            io::stdout().write_all(out.text.as_bytes())?;
+            io::stderr().write_all(err.text.as_bytes())?;
+            let code = output.status.code().unwrap_or(1);
+            if code != 0 {
+                std::process::exit(code);
+            }
+            Ok(())
+        }
+        Commands::Sign {
+            key,
+            alg,
+            enc,
+            data,
+            json,
+        } => {
+            let payload = match data {
+                Some(d) => d,
+                None => {
+                    let mut buf = String::new();
+                    io::stdin().read_to_string(&mut buf)?;
+                    buf
+                }
+            };
+            let out = client.sign(&key, alg.into(), enc.into(), &payload).await?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&out)?);
+            } else {
+                println!("{}", out.signature);
+            }
+            Ok(())
+        }
+        Commands::Check { key, all, json } => {
+            let target = if all { None } else { key.as_deref() };
+            let results = client.check(target).await?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&results)?);
+            } else if results.is_empty() {
+                println!("No secrets with configured healthchecks.");
+            } else {
+                for r in &results {
+                    let mark = if r.valid { "OK  " } else { "FAIL" };
+                    println!(
+                        "[{mark}] {:<30} {} ({}ms)",
+                        r.secret_id, r.detail, r.latency_ms
+                    );
+                }
+            }
+            if results.iter().any(|r| r.configured && !r.valid) {
+                std::process::exit(1);
+            }
+            Ok(())
+        }
+        Commands::Env { secrets } => {
+            let minted = client.mint_placeholders(&secrets).await?;
+            for (k, ph) in &minted.placeholders {
+                println!("export {k}=\"{ph}\"");
+            }
+            for (k, url) in &minted.base_urls {
+                println!("export {k}=\"{url}\"");
+            }
+            println!("export HTTPS_PROXY=\"{}\"", minted.mitm_proxy_url);
+            println!("export HTTP_PROXY=\"{}\"", minted.mitm_proxy_url);
+            println!("export SSL_CERT_FILE=\"{}\"", minted.ca_bundle_path);
+            println!("export REQUESTS_CA_BUNDLE=\"{}\"", minted.ca_bundle_path);
+            println!("export NODE_EXTRA_CA_CERTS=\"{}\"", minted.ca_bundle_path);
+            Ok(())
+        }
+        Commands::Import { dry_run, json } => {
+            let resp = client.admin_import(dry_run).await?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&resp)?);
+            } else {
+                println!(
+                    "Found {} key(s) in {}; {} newly inferred{}.",
+                    resp.total_in_file,
+                    paths.secrets_file.display(),
+                    resp.newly_inferred.len(),
+                    if dry_run { " (dry run)" } else { "" }
+                );
+                for m in resp.newly_inferred {
+                    println!(
+                        "  + {:<30} provider={:<14} hosts={}",
+                        m.id,
+                        m.provider,
+                        m.binding.allowed_hosts.join(",")
+                    );
+                }
+            }
+            Ok(())
+        }
+        Commands::Add {
+            key,
+            host,
+            inject,
+            desc,
+            tags,
+            projects,
+            stdin,
+        } => {
+            let value = read_secret_input(&key, stdin)?;
+            let parsed_inject = match inject {
+                Some(ref s) => Some(InjectionSpec::parse_compact(s)?),
+                None => None,
+            };
+            let meta = client
+                .admin_upsert_secret(&UpsertSecretRequest {
+                    id: key,
+                    value,
+                    host,
+                    inject: parsed_inject,
+                    description: desc,
+                    tags,
+                    projects,
+                })
+                .await?;
+            println!(
+                "Saved {} (provider={}, hosts={})",
+                meta.id,
+                meta.provider,
+                meta.binding.allowed_hosts.join(",")
+            );
+            Ok(())
+        }
+        Commands::Set { key, stdin } => {
+            let value = read_secret_input(&key, stdin)?;
+            let meta = client
+                .admin_upsert_secret(&UpsertSecretRequest {
+                    id: key,
+                    value,
+                    host: None,
+                    inject: None,
+                    description: None,
+                    tags: vec![],
+                    projects: vec![],
+                })
+                .await?;
+            println!("Updated {}", meta.id);
+            Ok(())
+        }
+        Commands::Rotate {
+            key,
+            skip_check,
+            stdin,
+        } => {
+            let new_value = read_secret_input(&key, stdin)?;
+            let res = client
+                .admin_rotate_secret(
+                    &key,
+                    &RotateSecretRequest {
+                        new_value,
+                        skip_check,
+                    },
+                )
+                .await?;
+            println!(
+                "Rotated {} -> v{} (healthcheck_ran={}, rollback_available={})",
+                res.id, res.version, res.healthcheck_ran, res.rollback_available
+            );
+            Ok(())
+        }
+        Commands::Rollback { key } => {
+            let _ = client.admin_rollback_secret(&key).await?;
+            println!("Rolled back {key} to previous value.");
+            Ok(())
+        }
+        Commands::Disable { key } => {
+            let _ = client
+                .admin_set_status(&key, SecretStatus::Disabled, None)
+                .await?;
+            println!("Disabled {key}.");
+            Ok(())
+        }
+        Commands::Enable { key } => {
+            let _ = client
+                .admin_set_status(&key, SecretStatus::Active, None)
+                .await?;
+            println!("Enabled {key}.");
+            Ok(())
+        }
+        Commands::Deprecate { key, replaced_by } => {
+            let _ = client
+                .admin_set_status(&key, SecretStatus::Deprecated, replaced_by.clone())
+                .await?;
+            println!("Deprecated {key} (replaced_by={:?}).", replaced_by);
+            Ok(())
+        }
+        Commands::Revoke { key } => {
+            let _ = client
+                .admin_set_status(&key, SecretStatus::Revoked, None)
+                .await?;
+            println!("Revoked {key} and invalidated leases referencing it.");
+            Ok(())
+        }
+        Commands::Rm { key } => {
+            let _ = client.admin_delete_secret(&key).await?;
+            println!("Removed {key}.");
+            Ok(())
+        }
+        Commands::Meta { action } => match action {
+            MetaCommands::Edit => {
+                let _ = client.ensure_started().await?;
+                let editor = std::env::var("EDITOR").unwrap_or_else(|_| "vi".into());
+                let status = Command::new(editor).arg(&paths.registry_file).status()?;
+                if !status.success() {
+                    anyhow::bail!("editor exited with status {:?}", status.code());
+                }
+                let _ = client.admin_reload().await?;
+                println!("Reloaded {}", paths.registry_file.display());
+                Ok(())
+            }
+        },
+        Commands::Policy { action } => match action {
+            PolicyCommands::AllowHost { key, host } => {
+                let meta = client
+                    .admin_update_policy(
+                        &key,
+                        &UpdatePolicyRequest {
+                            add_hosts: vec![host],
+                            ..Default::default()
+                        },
+                    )
+                    .await?;
+                println!(
+                    "Updated {} allowed_hosts: {}",
+                    meta.id,
+                    meta.binding.allowed_hosts.join(", ")
+                );
+                Ok(())
+            }
+            PolicyCommands::Set(a) => {
+                let a = *a;
+                let inject = match a.inject {
+                    Some(ref s) => Some(InjectionSpec::parse_compact(s)?),
+                    None => None,
+                };
+                let meta = client
+                    .admin_update_policy(
+                        &a.key,
+                        &UpdatePolicyRequest {
+                            allowed_hosts: a.hosts.map(split_csv),
+                            allowed_methods: a.methods.map(split_csv),
+                            allowed_paths: a.paths.map(split_csv),
+                            base_url: a.base_url,
+                            injection: inject,
+                            allow_raw_exec: a.allow_raw_exec,
+                            allowed_commands: a.allowed_commands.map(split_csv),
+                            description: a.desc,
+                            tags: a.tags.map(split_csv),
+                            projects: a.projects.map(split_csv),
+                            rotation_interval_days: a.rotation_days,
+                            ..Default::default()
+                        },
+                    )
+                    .await?;
+                println!("{}", serde_json::to_string_pretty(&meta)?);
+                Ok(())
+            }
+        },
+        Commands::Profile { action } => match action {
+            ProfileCommands::List { json } => {
+                let list = client.list_profiles().await?;
+                if json {
+                    println!("{}", serde_json::to_string_pretty(&list)?);
+                } else if list.is_empty() {
+                    println!("No profiles configured.");
+                } else {
+                    for p in list {
+                        println!(
+                            "{:<20} mode={:?} secrets=[{}] {}",
+                            p.name,
+                            p.mode,
+                            p.secrets.join(","),
+                            p.description
+                        );
+                    }
+                }
+                Ok(())
+            }
+            ProfileCommands::Add {
+                name,
+                secrets,
+                mode,
+                desc,
+                allowed_commands,
+            } => {
+                let prof = ExecProfile {
+                    name,
+                    description: desc,
+                    secrets,
+                    mode: mode.into(),
+                    env_map: BTreeMap::new(),
+                    allowed_commands: allowed_commands.map(split_csv).unwrap_or_default(),
+                };
+                let saved = client.admin_upsert_profile(&prof).await?;
+                println!("Saved profile '{}'", saved.name);
+                Ok(())
+            }
+            ProfileCommands::Rm { name } => {
+                let _ = client.admin_delete_profile(&name).await?;
+                println!("Removed profile '{name}'.");
+                Ok(())
+            }
+        },
+        Commands::Lease { action } => match action {
+            LeaseCommands::Create {
+                caller,
+                project,
+                secrets,
+                ttl,
+                json,
+            } => {
+                let ttl_secs = parse_ttl_secs(&ttl)?;
+                let res = client
+                    .admin_create_lease(&CreateLeaseRequest {
+                        caller,
+                        project,
+                        secrets,
+                        allowed_modes: vec![],
+                        ttl_secs,
+                    })
+                    .await?;
+                if json {
+                    println!("{}", serde_json::to_string_pretty(&res)?);
+                } else {
+                    println!("Lease ID:  {}", res.lease.id);
+                    println!("Expires:   {}", res.lease.expires_at.to_rfc3339());
+                    println!("Token:     {}", res.token);
+                    println!(
+                        "\nExport in agent shell:\n  export AGENT_SECRETS_TOKEN=\"{}\"",
+                        res.token
+                    );
+                }
+                Ok(())
+            }
+            LeaseCommands::List { json } => {
+                let list = client.admin_list_leases().await?;
+                if json {
+                    println!("{}", serde_json::to_string_pretty(&list)?);
+                } else if list.is_empty() {
+                    println!("No leases.");
+                } else {
+                    for l in list {
+                        println!(
+                            "{} caller={:<14} active={:<5} expires={} secrets=[{}]",
+                            l.id,
+                            l.caller,
+                            l.active,
+                            l.expires_at.to_rfc3339(),
+                            if l.secrets.is_empty() {
+                                "*".into()
+                            } else {
+                                l.secrets.join(",")
+                            }
+                        );
+                    }
+                }
+                Ok(())
+            }
+            LeaseCommands::Revoke { id } => {
+                let _ = client.admin_revoke_lease(&id).await?;
+                println!("Revoked lease {id}.");
+                Ok(())
+            }
+        },
+        Commands::Panic => {
+            let res = client.admin_panic().await?;
+            println!("PANIC activated: {}", res);
+            Ok(())
+        }
+        Commands::Unpanic => {
+            let _ = client.admin_unpanic().await?;
+            println!("Daemon unlocked.");
+            Ok(())
+        }
+        Commands::Audit {
+            tail,
+            secret,
+            denied,
+            verify,
+            json,
+        } => {
+            if verify {
+                let check = client.admin_verify_audit().await?;
+                if json {
+                    println!("{}", serde_json::to_string_pretty(&check)?);
+                } else {
+                    println!(
+                        "Audit chain: {} ({})",
+                        if check.valid { "VALID" } else { "INVALID" },
+                        check.detail
+                    );
+                }
+                if !check.valid {
+                    std::process::exit(1);
+                }
+                return Ok(());
+            }
+            let entries = client.audit(tail, secret.as_deref(), denied).await?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&entries)?);
+            } else if entries.is_empty() {
+                println!("No audit entries found.");
+            } else {
+                for e in entries {
+                    println!(
+                        "#{} {} {:?} {:<13} secret={:<24} host={:<22} {}",
+                        e.seq,
+                        e.timestamp.format("%Y-%m-%d %H:%M:%S"),
+                        e.decision,
+                        e.action,
+                        e.secret_id.as_deref().unwrap_or("-"),
+                        e.target_host.as_deref().unwrap_or("-"),
+                        e.reason
+                    );
+                }
+            }
+            Ok(())
+        }
+        Commands::Doctor { harden_harnesses } => {
+            run_doctor(&paths, &client, harden_harnesses).await
+        }
+        Commands::Scan { path, json } => {
+            let store = SecretStore::load(&paths.secrets_file)?;
+            let scrubber = Scrubber::from_secrets(&store.all_for_scrubbing());
+            let findings = scrubber.scan_directory(&path)?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&findings)?);
+            } else if findings.is_empty() {
+                println!(
+                    "Clean: no registered secrets found under {}.",
+                    path.display()
+                );
+            } else {
+                for f in &findings {
+                    println!(
+                        "LEAK {}:{} matches {} ({})",
+                        f.path, f.line, f.secret_id, f.variant
+                    );
+                }
+            }
+            if !findings.is_empty() {
+                std::process::exit(1);
+            }
+            Ok(())
+        }
+        Commands::Sandbox { command } => run_sandbox(&paths, &command),
+        Commands::Reveal {
+            key,
+            confirm,
+            clipboard,
+        } => {
+            if !confirm {
+                anyhow::bail!("pass --confirm to break-glass reveal a raw secret");
+            }
+            let res = client.admin_reveal(&key).await?;
+            if clipboard {
+                copy_to_clipboard(&res.value)?;
+                println!("Copied {key} to clipboard (recorded in audit log).");
+            } else {
+                println!("{}", res.value);
+            }
+            Ok(())
+        }
+        Commands::GitCredential { action } => handle_git_credential(&action, &paths).await,
+    }
+}
+
+async fn handle_daemon(
+    action: DaemonCommands,
+    paths: DaemonPaths,
+    exe: PathBuf,
+    client: DaemonClient,
+) -> anyhow::Result<()> {
+    match action {
+        DaemonCommands::Run => {
+            let state = DaemonState::load(paths)?;
+            let running = start_daemon(state).await?;
+            let shutdown = running.state.shutdown.clone();
+            tokio::spawn(async move {
+                let _ = tokio::signal::ctrl_c().await;
+                shutdown.cancel();
+            });
+            running.wait().await;
+            Ok(())
+        }
+        DaemonCommands::Start => {
+            let h = client.ensure_started().await?;
+            println!(
+                "Daemon running (pid={}, http={}, mitm={}, mcp={})",
+                h.pid, h.http_addr, h.mitm_addr, h.mcp_endpoint
+            );
+            Ok(())
+        }
+        DaemonCommands::Stop => {
+            let no_start = client.with_auto_start(false);
+            match no_start.admin_shutdown().await {
+                Ok(_) => println!("Daemon stopped."),
+                Err(_) => println!("Daemon is not running."),
+            }
+            Ok(())
+        }
+        DaemonCommands::Restart => {
+            let _ = client.clone().with_auto_start(false).admin_shutdown().await;
+            tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+            let h = client.ensure_started().await?;
+            println!("Daemon restarted (pid={}, http={})", h.pid, h.http_addr);
+            Ok(())
+        }
+        DaemonCommands::Status { json } => {
+            let no_start = client.with_auto_start(false);
+            match no_start.health().await {
+                Ok(h) => {
+                    if json {
+                        println!("{}", serde_json::to_string_pretty(&h)?);
+                    } else {
+                        println!("Status:       running (v{})", h.version);
+                        println!("PID:          {}", h.pid);
+                        println!("Secrets:      {}", h.secrets_count);
+                        println!("Panic locked: {}", h.panic_locked);
+                        println!("HTTP API:     http://{}", h.http_addr);
+                        println!("MITM Proxy:   http://{}", h.mitm_addr);
+                        println!("MCP (HTTP):   {}", h.mcp_endpoint);
+                        println!("CA Bundle:    {}", h.ca_bundle_path);
+                    }
+                    Ok(())
+                }
+                Err(_) => {
+                    if json {
+                        println!("{{\"status\":\"stopped\"}}");
+                    } else {
+                        println!("Status: stopped (will auto-start automatically on next command)");
+                    }
+                    Ok(())
+                }
+            }
+        }
+        DaemonCommands::Install => {
+            let plist = install_launchd_agent(&paths, &exe)?;
+            println!("Installed macOS LaunchAgent at {}", plist.display());
+            Ok(())
+        }
+        DaemonCommands::Uninstall => {
+            if uninstall_launchd_agent()? {
+                println!("Removed macOS LaunchAgent.");
+            } else {
+                println!("No LaunchAgent installed.");
+            }
+            Ok(())
+        }
+        DaemonCommands::Logs { lines } => {
+            if !paths.log_file.exists() {
+                println!("No daemon log at {}", paths.log_file.display());
+                return Ok(());
+            }
+            let content = std::fs::read_to_string(&paths.log_file)?;
+            let all: Vec<&str> = content.lines().collect();
+            let start = all.len().saturating_sub(lines);
+            for line in &all[start..] {
+                println!("{line}");
+            }
+            Ok(())
+        }
+    }
+}
+
+async fn handle_mcp(action: McpCommands, client: DaemonClient) -> anyhow::Result<()> {
+    match action {
+        McpCommands::Serve { transport, port } => {
+            // Auto-start daemon immediately so MCP calls never stall on first tool invocation.
+            let _ = client.ensure_started().await?;
+            let backend = Arc::new(client.with_caller("mcp"));
+            match transport {
+                McpTransport::Stdio => serve_stdio(backend).await,
+                McpTransport::Http => {
+                    let shutdown = CancellationToken::new();
+                    let svc = build_streamable_http_service(backend, shutdown.clone());
+                    let app = axum::Router::new().nest_service("/mcp", svc);
+                    let listener = tokio::net::TcpListener::bind(("127.0.0.1", port)).await?;
+                    eprintln!(
+                        "agent-secrets MCP 2026-07-28 Streamable HTTP listening at http://127.0.0.1:{port}/mcp"
+                    );
+                    axum::serve(listener, app).await?;
+                    Ok(())
+                }
+            }
+        }
+    }
+}
+
+async fn run_doctor(
+    paths: &DaemonPaths,
+    client: &DaemonClient,
+    harden_harnesses: bool,
+) -> anyhow::Result<()> {
+    let store = SecretStore::load(&paths.secrets_file)?;
+    let perms_ok = store.file_permissions_ok()?;
+    println!(
+        "[{}] ~/.secrets ({}, {} keys, mode 0600={})",
+        if perms_ok { "OK  " } else { "WARN" },
+        paths.secrets_file.display(),
+        store.len(),
+        perms_ok
+    );
+
+    let health = client.ensure_started().await?;
+    println!(
+        "[OK  ] Daemon healthy (pid={}, http={}, mitm={}, mcp={})",
+        health.pid, health.http_addr, health.mitm_addr, health.mcp_endpoint
+    );
+
+    let audit = client.admin_verify_audit().await?;
+    println!(
+        "[{}] Audit hash chain ({})",
+        if audit.valid { "OK  " } else { "FAIL" },
+        audit.detail
+    );
+
+    let secrets = client.list_secrets(&SecretListFilter::default()).await?;
+    let missing_hosts: Vec<&str> = secrets
+        .iter()
+        .filter(|m| {
+            m.binding.allowed_hosts.is_empty() && m.provider != "database" && m.provider != "aws"
+        })
+        .map(|m| m.id.as_str())
+        .collect();
+    if missing_hosts.is_empty() {
+        println!("[OK  ] All HTTP secrets have explicit allowed_hosts policies");
+    } else {
+        println!(
+            "[WARN] {} secret(s) have no allowed_hosts yet: {}",
+            missing_hosts.len(),
+            missing_hosts.join(", ")
+        );
+    }
+
+    let expiring: Vec<&str> = secrets
+        .iter()
+        .filter(|m| m.is_expired() || m.is_expiring_within(14))
+        .map(|m| m.id.as_str())
+        .collect();
+    if !expiring.is_empty() {
+        println!("[WARN] Expiring/expired secrets: {}", expiring.join(", "));
+    }
+
+    if harden_harnesses {
+        println!("\n--- Recommended Harness Guardrails ---");
+        println!("1. Claude Code (~/.claude/settings.json):");
+        println!(
+            r#"{{
+  "permissions": {{
+    "deny": ["Read(~/.secrets)", "Bash(cat *~/.secrets*)", "Bash(source *~/.secrets*)"]
+  }}
+}}"#
+        );
+        println!("\n2. MCP config (stdio — auto-starts daemon):");
+        println!(
+            r#"{{
+  "mcpServers": {{
+    "agent-secrets": {{
+      "command": "asec",
+      "args": ["mcp", "serve"]
+    }}
+  }}
+}}"#
+        );
+        println!(
+            "\n3. Streamable HTTP MCP (always-on daemon): {}\n   Header: Authorization: Bearer $(cat {})",
+            health.mcp_endpoint,
+            paths.agent_token_file.display()
+        );
+    }
+
+    Ok(())
+}
+
+fn run_sandbox(paths: &DaemonPaths, command: &[String]) -> anyhow::Result<()> {
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = (paths, command);
+        anyhow::bail!(
+            "`asec sandbox` uses macOS Seatbelt (sandbox-exec) and is only supported on macOS"
+        );
+    }
+
+    #[cfg(target_os = "macos")]
+    {
+        let secrets_canonical = std::fs::canonicalize(&paths.secrets_file)
+            .unwrap_or_else(|_| paths.secrets_file.clone());
+        let profile = format!(
+            "(version 1)\n(allow default)\n(deny file-read* (literal \"{}\"))\n",
+            secrets_canonical.display()
+        );
+        let status = Command::new("/usr/bin/sandbox-exec")
+            .arg("-p")
+            .arg(profile)
+            .args(command)
+            .status()?;
+        let code = status.code().unwrap_or(1);
+        if code != 0 {
+            std::process::exit(code);
+        }
+        Ok(())
+    }
+}
+
+async fn handle_git_credential(action: &str, paths: &DaemonPaths) -> anyhow::Result<()> {
+    if action != "get" {
+        return Ok(());
+    }
+    let stdin = io::stdin();
+    let mut host = String::new();
+    for line in stdin.lock().lines().map_while(Result::ok) {
+        if line.is_empty() {
+            break;
+        }
+        if let Some(h) = line.strip_prefix("host=") {
+            host = h.trim().to_string();
+        }
+    }
+    if host.is_empty() {
+        return Ok(());
+    }
+    let store = SecretStore::load(&paths.secrets_file)?;
+    let reg = Registry::load(&paths.registry_file)?;
+    for meta in reg.data.secrets.values() {
+        if meta.lifecycle.status == SecretStatus::Active
+            && secrets_policy::host_matches_allowlist(&host, &meta.binding.allowed_hosts)
+            && meta.provider == "github"
+            && let Some(secret) = store.get(&meta.id)
+        {
+            use secrecy::ExposeSecret;
+            println!("username=x-access-token");
+            println!("password={}", secret.expose_secret());
+            return Ok(());
+        }
+    }
+    Ok(())
+}
+
+fn read_secret_input(key: &str, from_stdin: bool) -> anyhow::Result<String> {
+    if from_stdin || !is_stdin_tty() {
+        let mut buf = String::new();
+        io::stdin().read_to_string(&mut buf)?;
+        let trimmed = buf.trim_end_matches(&['\r', '\n'][..]).to_string();
+        if trimmed.is_empty() {
+            anyhow::bail!("empty secret value received on stdin");
+        }
+        return Ok(trimmed);
+    }
+
+    eprint!("Enter value for {key} (input hidden): ");
+    io::stderr().flush()?;
+    let val = read_password_tty()?;
+    eprintln!();
+    if val.is_empty() {
+        anyhow::bail!("empty secret value");
+    }
+    Ok(val)
+}
+
+fn is_stdin_tty() -> bool {
+    unsafe { libc::isatty(libc::STDIN_FILENO) == 1 }
+}
+
+fn read_password_tty() -> io::Result<String> {
+    let fd = libc::STDIN_FILENO;
+    let mut orig: libc::termios = unsafe { std::mem::zeroed() };
+    if unsafe { libc::tcgetattr(fd, &mut orig) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let mut muted = orig;
+    muted.c_lflag &= !libc::ECHO;
+    if unsafe { libc::tcsetattr(fd, libc::TCSANOW, &muted) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+
+    let mut line = String::new();
+    let res = io::stdin().read_line(&mut line);
+    let _ = unsafe { libc::tcsetattr(fd, libc::TCSANOW, &orig) };
+    res?;
+    Ok(line.trim_end_matches(&['\r', '\n'][..]).to_string())
+}
+
+fn copy_to_clipboard(value: &str) -> anyhow::Result<()> {
+    #[cfg(target_os = "macos")]
+    {
+        let mut child = Command::new("pbcopy").stdin(Stdio::piped()).spawn()?;
+        if let Some(mut stdin) = child.stdin.take() {
+            stdin.write_all(value.as_bytes())?;
+        }
+        let status = child.wait()?;
+        if !status.success() {
+            anyhow::bail!("pbcopy failed");
+        }
+        Ok(())
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = value;
+        anyhow::bail!("--clipboard is currently supported on macOS via pbcopy");
+    }
+}
+
+fn split_csv(s: String) -> Vec<String> {
+    s.split(',')
+        .map(|part| part.trim().to_string())
+        .filter(|part| !part.is_empty())
+        .collect()
+}
+
+pub fn parse_ttl_secs(raw: &str) -> anyhow::Result<i64> {
+    let s = raw.trim();
+    if let Some(n) = s.strip_suffix('s') {
+        return Ok(n.parse::<i64>()?);
+    }
+    if let Some(n) = s.strip_suffix('m') {
+        return Ok(n.parse::<i64>()? * 60);
+    }
+    if let Some(n) = s.strip_suffix('h') {
+        return Ok(n.parse::<i64>()? * 3600);
+    }
+    if let Some(n) = s.strip_suffix('d') {
+        return Ok(n.parse::<i64>()? * 86400);
+    }
+    Ok(s.parse::<i64>()?)
+}
+
+pub fn config_path_display(p: &Path) -> String {
+    p.to_string_lossy().into_owned()
+}
