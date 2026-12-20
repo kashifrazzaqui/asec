@@ -81,7 +81,7 @@ impl Scrubber {
         }
 
         // Longest needle first avoids partial replacements when one secret is a substring of another.
-        patterns.sort_by(|a, b| b.needle.len().cmp(&a.needle.len()));
+        patterns.sort_by_key(|a| std::cmp::Reverse(a.needle.len()));
         Self { patterns }
     }
 

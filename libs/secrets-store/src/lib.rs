@@ -76,11 +76,13 @@ impl SecretStore {
     }
 
     pub fn reload(&self) -> Result<(), StoreError> {
-        let parsed = parse_file(&self.path)?;
+        // Hold the write lock across disk read so a delayed file-watcher reload can never
+        // read an older file snapshot and overwrite a newer `set()` / `remove()` in memory.
         let mut guard = self
             .inner
             .write()
             .expect("secrets-store write lock poisoned");
+        let parsed = parse_file(&self.path)?;
         *guard = parsed;
         Ok(())
     }
@@ -500,5 +502,31 @@ mod tests {
         let secret = SecretString::from("super-secret-token-xyz");
         let debug = format!("{secret:?}");
         assert!(!debug.contains("super-secret-token-xyz"));
+    }
+
+    #[test]
+    fn should_preserve_latest_value_under_concurrent_set_and_reload() {
+        let dir = TempDir::new().unwrap();
+        let file = dir.path().join(".secrets");
+        let store = SecretStore::load(&file).unwrap();
+        store.set("KEY", SecretString::from("v0")).unwrap();
+
+        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let stop_bg = stop.clone();
+        let store_bg = store.clone();
+        let reloader = std::thread::spawn(move || {
+            while !stop_bg.load(std::sync::atomic::Ordering::Relaxed) {
+                let _ = store_bg.reload();
+            }
+        });
+
+        for i in 1..=50 {
+            let val = format!("v{i}");
+            store.set("KEY", SecretString::from(val.clone())).unwrap();
+            assert_eq!(store.get("KEY").unwrap().expose_secret(), val);
+        }
+        stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        reloader.join().unwrap();
+        assert_eq!(store.get("KEY").unwrap().expose_secret(), "v50");
     }
 }

@@ -122,10 +122,14 @@ impl DaemonState {
     }
 
     pub fn reload_registry_from_disk(&self) -> anyhow::Result<()> {
-        let mut reg = Registry::load(&self.paths.registry_file)?;
         let keys = self.store.keys();
+        // Hold registry write lock across disk load so a delayed watcher event cannot
+        // overwrite a newer in-memory mutation with a stale snapshot from disk.
+        let mut guard = self.registry.write().expect("registry lock poisoned");
+        let mut reg = Registry::load(&self.paths.registry_file)?;
         reg.sync_keys(&keys);
-        *self.registry.write().expect("registry lock poisoned") = reg;
+        *guard = reg;
+        drop(guard);
         self.notify_catalog_changed();
         Ok(())
     }
