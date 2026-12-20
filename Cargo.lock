@@ -2121,6 +2121,7 @@ dependencies = [
  "thiserror",
  "tokio",
  "tokio-util",
+ "toml",
  "tower",
  "tower-service",
  "tracing",

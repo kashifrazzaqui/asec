@@ -15,7 +15,9 @@ use secrets_daemon::server::{
     ApiErrorBody, CreateLeaseRequest, RotateSecretRequest, UpdatePolicyRequest,
     UpsertSecretRequest, check_loopback_and_origin, extract_bearer, start_daemon,
 };
-use secrets_daemon::{DaemonClient, DaemonPaths, DaemonState};
+use secrets_daemon::{
+    DaemonClient, DaemonConfig, DaemonPaths, DaemonState, PathOverrides, tilde_display,
+};
 use secrets_mcp::{SecretListFilter, build_streamable_http_service, serve_stdio};
 use secrets_proxy::broker::{BrokerHttpRequest, ExtraSecretBinding};
 use secrets_proxy::exec::ExecRequest;
@@ -31,9 +33,21 @@ use tokio_util::sync::CancellationToken;
     name = "asec",
     bin_name = "asec",
     version,
-    about = "Safe local secret broker (CLI, HTTP/2 API, Reverse/MITM Proxy, and MCP 2026-07-28) backed by ~/.secrets"
+    about = "Safe local secret broker (CLI, HTTP/2 API, Reverse/MITM Proxy, and MCP 2026-07-28)"
 )]
 pub struct Cli {
+    /// Override path to the secrets file (overrides AGENT_SECRETS_FILE and config.toml)
+    #[arg(long = "secrets-file", global = true)]
+    pub secrets_file: Option<PathBuf>,
+    /// Override agent-secrets data directory (overrides AGENT_SECRETS_HOME)
+    #[arg(long = "home", global = true)]
+    pub home_dir: Option<PathBuf>,
+    /// Override local HTTP API / reverse proxy port (overrides AGENT_SECRETS_PORT and config.toml)
+    #[arg(long = "http-port", global = true)]
+    pub http_port: Option<u16>,
+    /// Override local CONNECT MITM proxy port (overrides AGENT_SECRETS_PROXY_PORT and config.toml)
+    #[arg(long = "proxy-port", global = true)]
+    pub mitm_port: Option<u16>,
     #[command(subcommand)]
     pub command: Commands,
 }
@@ -150,6 +164,11 @@ pub enum Commands {
     Daemon {
         #[command(subcommand)]
         action: DaemonCommands,
+    },
+    /// View or persist default paths and ports in config.toml
+    Config {
+        #[command(subcommand)]
+        action: ConfigCommands,
     },
     /// Import ~/.secrets and auto-infer providers, hosts, and injection schemes
     Import {
@@ -314,6 +333,19 @@ pub enum DaemonCommands {
 }
 
 #[derive(Subcommand, Debug)]
+pub enum ConfigCommands {
+    /// Show resolved paths, ports, and saved config.toml values
+    Show {
+        #[arg(long)]
+        json: bool,
+    },
+    /// Persist --secrets-file, --http-port, or --proxy-port to config.toml
+    Set,
+    /// Reset saved config.toml overrides back to built-in defaults
+    Reset,
+}
+
+#[derive(Subcommand, Debug)]
 pub enum MetaCommands {
     /// Open registry.toml in $EDITOR and hot-reload the daemon on exit
     Edit,
@@ -457,7 +489,13 @@ impl From<CliSignEnc> for SignatureEncoding {
 
 pub async fn run_cli() -> anyhow::Result<()> {
     let cli = Cli::parse();
-    let paths = DaemonPaths::from_env();
+    let overrides = PathOverrides {
+        home_dir: cli.home_dir.clone(),
+        secrets_file: cli.secrets_file.clone(),
+        http_port: cli.http_port,
+        mitm_port: cli.mitm_port,
+    };
+    let paths = DaemonPaths::resolve(&overrides);
     let exe = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("asec"));
 
     // Route all tracing output to stderr so stdout stays pure for JSON / MCP stdio.
@@ -473,6 +511,7 @@ pub async fn run_cli() -> anyhow::Result<()> {
 
     match cli.command {
         Commands::Daemon { action } => handle_daemon(action, paths, exe, client).await,
+        Commands::Config { action } => handle_config(action, &overrides, &paths, &client).await,
         Commands::Mcp { action } => handle_mcp(action, client).await,
         Commands::List {
             tag,
@@ -1171,6 +1210,100 @@ pub async fn run_cli() -> anyhow::Result<()> {
     }
 }
 
+async fn handle_config(
+    action: ConfigCommands,
+    overrides: &PathOverrides,
+    paths: &DaemonPaths,
+    client: &DaemonClient,
+) -> anyhow::Result<()> {
+    match action {
+        ConfigCommands::Show { json } => {
+            let saved = DaemonConfig::load(&paths.config_file)?;
+            if json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&serde_json::json!({
+                        "config_file": paths.config_file,
+                        "home_dir": paths.home_dir,
+                        "secrets_file": paths.secrets_file,
+                        "registry_file": paths.registry_file,
+                        "http_port": paths.http_port,
+                        "mitm_port": paths.mitm_port,
+                        "saved_config": saved,
+                    }))?
+                );
+            } else {
+                println!("Config file:  {}", paths.config_file.display());
+                println!("Home dir:     {}", paths.home_dir.display());
+                println!("Secrets file: {}", paths.secrets_file.display());
+                println!("Registry:     {}", paths.registry_file.display());
+                println!("HTTP port:    {}", paths.http_port);
+                println!("MITM port:    {}", paths.mitm_port);
+            }
+            Ok(())
+        }
+        ConfigCommands::Set => {
+            if overrides.secrets_file.is_none()
+                && overrides.http_port.is_none()
+                && overrides.mitm_port.is_none()
+            {
+                anyhow::bail!(
+                    "pass at least one setting to persist: --secrets-file <PATH>, --http-port <PORT>, or --proxy-port <PORT>"
+                );
+            }
+            paths.ensure_dirs()?;
+            let mut cfg = DaemonConfig::load(&paths.config_file)?;
+            if let Some(ref sf) = overrides.secrets_file {
+                let raw = sf.to_string_lossy();
+                let stored = if raw == "~" || raw.starts_with("~/") || sf.is_absolute() {
+                    raw.into_owned()
+                } else {
+                    std::env::current_dir()?
+                        .join(sf)
+                        .to_string_lossy()
+                        .into_owned()
+                };
+                cfg.secrets_file = Some(stored);
+            }
+            if let Some(p) = overrides.http_port {
+                cfg.http_port = Some(p);
+            }
+            if let Some(p) = overrides.mitm_port {
+                cfg.mitm_port = Some(p);
+            }
+            cfg.save(&paths.config_file)?;
+
+            // Stop any running daemon so the next command picks up the updated config immediately.
+            let was_running = client
+                .clone()
+                .with_auto_start(false)
+                .admin_shutdown()
+                .await
+                .is_ok();
+            println!("Saved configuration to {}", paths.config_file.display());
+            if was_running {
+                println!(
+                    "Stopped running daemon so updated settings take effect automatically on next command."
+                );
+            }
+            Ok(())
+        }
+        ConfigCommands::Reset => {
+            if paths.config_file.exists() {
+                std::fs::remove_file(&paths.config_file)?;
+                let _ = client.clone().with_auto_start(false).admin_shutdown().await;
+                println!(
+                    "Removed {} (restored defaults).",
+                    paths.config_file.display()
+                );
+            } else {
+                println!("No config.toml present; already using defaults.");
+            }
+            Ok(())
+        }
+    }
+}
+
 async fn handle_daemon(
     action: DaemonCommands,
     paths: DaemonPaths,
@@ -1339,7 +1472,7 @@ async fn run_doctor(
     let store = SecretStore::load(&paths.secrets_file)?;
     let perms_ok = store.file_permissions_ok()?;
     println!(
-        "[{}] ~/.secrets ({}, {} keys, mode 0600={})",
+        "[{}] Secrets file ({}, {} keys, mode 0600={})",
         if perms_ok { "OK  " } else { "WARN" },
         paths.secrets_file.display(),
         store.len(),
@@ -1387,27 +1520,32 @@ async fn run_doctor(
     }
 
     if harden_harnesses {
+        let secrets_display = tilde_display(&paths.secrets_file);
+        let secrets_filename = paths
+            .secrets_file
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or(".secrets");
+        let claude_settings = serde_json::json!({
+            "permissions": {
+                "deny": [
+                    format!("Read({secrets_display})"),
+                    format!("Bash(cat *{secrets_display}*)"),
+                    format!("Bash(source *{secrets_display}*)"),
+                    "Bash(asec reveal *)"
+                ]
+            }
+        });
         println!("\n--- Recommended Harness Guardrails ---");
         println!("1. Claude Code (~/.claude/settings.json):");
-        println!(
-            r#"{{
-  "permissions": {{
-    "deny": [
-      "Read(~/.secrets)",
-      "Bash(cat *~/.secrets*)",
-      "Bash(source *~/.secrets*)",
-      "Bash(asec reveal *)"
-    ]
-  }}
-}}"#
-        );
+        println!("{}", serde_json::to_string_pretty(&claude_settings)?);
         println!("\n2. OpenAI Codex CLI (~/.codex/config.toml):");
         println!(
             r#"[mcp_servers.agent-secrets]
 command = "asec"
 args = ["mcp", "serve"]
 
-# Keep Codex sandbox enabled (read-only/workspace-write) so ~/.secrets is outside workspace roots."#
+# Keep Codex sandbox enabled (read-only/workspace-write) so {secrets_display} is outside workspace roots."#
         );
         println!("\n3. Cursor (~/.cursor/mcp.json + workspace .cursorignore):");
         println!(
@@ -1419,7 +1557,7 @@ args = ["mcp", "serve"]
     }}
   }}
 }}
-# Also add `.env*` and `**/.secrets` to your `.cursorignore`."#
+# Also add `.env*` and `**/{secrets_filename}` to your `.cursorignore`."#
         );
         println!(
             "\n4. Streamable HTTP MCP (always-on daemon): {}\n   Header: Authorization: Bearer $(cat {})",
@@ -1618,4 +1756,15 @@ pub fn parse_ttl_secs(raw: &str) -> anyhow::Result<i64> {
 
 pub fn config_path_display(p: &Path) -> String {
     p.to_string_lossy().into_owned()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use clap::CommandFactory;
+
+    #[test]
+    fn should_have_valid_clap_cli_definition_without_flag_collisions() {
+        Cli::command().debug_assert();
+    }
 }

@@ -4,7 +4,7 @@
 
 If you discover a security vulnerability in `agent-secrets` (`asec`), please report it privately rather than opening a public GitHub issue:
 
-- Use **GitHub Private Vulnerability Reporting** (`Security` -> `Advisories` -> `Report a vulnerability`) on https://github.com/kashifrazzaqui/agent-secrets.
+- Use **GitHub Private Vulnerability Reporting** (`Security` -> `Advisories` -> `Report a vulnerability`) on https://github.com/kashifrazzaqui/asec.
 
 Please include:
 - A clear description of the issue and impact.

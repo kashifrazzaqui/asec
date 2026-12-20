@@ -1326,3 +1326,127 @@ async fn should_enforce_profile_allowed_commands_render_panic_and_multi_host_git
 
     let _ = run_asec(&["daemon", "stop"]);
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn should_support_config_toml_cli_secrets_file_override_and_custom_doctor_path() {
+    let dir = TempDir::new().unwrap();
+    let home = dir.path().join("as-home");
+    let custom_env = dir.path().join("my-custom.env");
+    let override_env = dir.path().join("one-off.env");
+    fs::write(
+        &custom_env,
+        "export CUSTOM_SVC_KEY=\"sk-custom-file-123456\"\n",
+    )
+    .unwrap();
+    fs::write(
+        &override_env,
+        "export ONEOFF_KEY=\"sk-oneoff-file-654321\"\n",
+    )
+    .unwrap();
+
+    // 1. Persist custom secrets file and ephemeral ports in config.toml via `asec config set`.
+    let set_out = Command::new(asec_bin())
+        .args([
+            "--home",
+            home.to_str().unwrap(),
+            "config",
+            "set",
+            "--secrets-file",
+            custom_env.to_str().unwrap(),
+            "--http-port",
+            "0",
+            "--proxy-port",
+            "0",
+        ])
+        .env_remove("AGENT_SECRETS_FILE")
+        .env_remove("AGENT_SECRETS_HOME")
+        .env_remove("AGENT_SECRETS_PORT")
+        .env_remove("AGENT_SECRETS_PROXY_PORT")
+        .output()
+        .unwrap();
+    assert!(
+        set_out.status.success(),
+        "config set failed: {}",
+        String::from_utf8_lossy(&set_out.stderr)
+    );
+
+    // 2. Subsequent `asec list` with NO AGENT_SECRETS_FILE env var reads from config.toml!
+    let list_out = Command::new(asec_bin())
+        .args(["--home", home.to_str().unwrap(), "list", "--json"])
+        .env_remove("AGENT_SECRETS_FILE")
+        .env_remove("AGENT_SECRETS_HOME")
+        .env_remove("AGENT_SECRETS_PORT")
+        .env_remove("AGENT_SECRETS_PROXY_PORT")
+        .output()
+        .unwrap();
+    assert!(
+        list_out.status.success(),
+        "list via config.toml failed: {}",
+        String::from_utf8_lossy(&list_out.stderr)
+    );
+    let list_stdout = String::from_utf8_lossy(&list_out.stdout);
+    assert!(list_stdout.contains("CUSTOM_SVC_KEY"), "got: {list_stdout}");
+    assert!(!list_stdout.contains("sk-custom-file-123456"));
+
+    // 3. `asec doctor --harden-harnesses` substitutes the actual custom secrets file path
+    //    (not hardcoded `~/.secrets`).
+    let doc_out = Command::new(asec_bin())
+        .args([
+            "--home",
+            home.to_str().unwrap(),
+            "doctor",
+            "--harden-harnesses",
+        ])
+        .env_remove("AGENT_SECRETS_FILE")
+        .env_remove("AGENT_SECRETS_HOME")
+        .env_remove("AGENT_SECRETS_PORT")
+        .env_remove("AGENT_SECRETS_PROXY_PORT")
+        .output()
+        .unwrap();
+    assert!(
+        doc_out.status.success(),
+        "doctor failed: {}",
+        String::from_utf8_lossy(&doc_out.stderr)
+    );
+    let doc_stdout = String::from_utf8_lossy(&doc_out.stdout);
+    let custom_str = custom_env.to_string_lossy();
+    assert!(
+        doc_stdout.contains(&format!("Read({custom_str})")),
+        "doctor should render configured path in Claude deny rules, got:\n{doc_stdout}"
+    );
+    assert!(
+        doc_stdout.contains("**/my-custom.env"),
+        "doctor should render configured filename in Cursor hint, got:\n{doc_stdout}"
+    );
+    assert!(
+        !doc_stdout.contains("Read(~/.secrets)"),
+        "doctor must not hardcode ~/.secrets when custom secrets file is configured:\n{doc_stdout}"
+    );
+
+    // 4. `asec config show --json` reflects the configured file and ports, and `--secrets-file` overrides it.
+    let show_override = Command::new(asec_bin())
+        .args([
+            "--home",
+            home.to_str().unwrap(),
+            "--secrets-file",
+            override_env.to_str().unwrap(),
+            "config",
+            "show",
+            "--json",
+        ])
+        .env_remove("AGENT_SECRETS_FILE")
+        .env_remove("AGENT_SECRETS_HOME")
+        .output()
+        .unwrap();
+    assert!(show_override.status.success());
+    let show_json: serde_json::Value = serde_json::from_slice(&show_override.stdout).unwrap();
+    assert_eq!(
+        show_json["secrets_file"].as_str().unwrap(),
+        override_env.to_str().unwrap()
+    );
+
+    let _ = Command::new(asec_bin())
+        .args(["--home", home.to_str().unwrap(), "daemon", "stop"])
+        .env_remove("AGENT_SECRETS_HOME")
+        .output();
+}

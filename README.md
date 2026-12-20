@@ -33,10 +33,46 @@ Local, single-binary Rust credential broker shipping a **CLI**, **HTTP/2 API + R
 Requires **Rust 1.91+**.
 
 ```bash
-cargo install --path apps/asec
+# Install directly from GitHub
+cargo install --git https://github.com/kashifrazzaqui/asec --locked asec
+
+# Or from a local clone
+cargo install --path apps/asec --locked
 ```
 
 Installs both `asec` and `agent-secrets`.
+
+## Set Up with Your Coding Agent
+
+Don't want to wire everything up manually? Paste this prompt into your coding agent (Codex, Cursor, OpenCode, Antigravity, etc.):
+
+```text
+Install and configure `asec` (https://github.com/kashifrazzaqui/asec) as my local credential broker and MCP server.
+
+Strict safety rule: NEVER read, `cat`, `grep`, `source`, or print the contents of my secrets file (`~/.secrets` or any `.env` file).
+
+Steps:
+1. Check that Rust 1.91+ is installed (`rustc --version`), then install `asec`:
+   cargo install --git https://github.com/kashifrazzaqui/asec --locked asec
+2. Ask me where my secrets file lives if it is not `~/.secrets`. If I use a different path, save it with:
+   asec config set --secrets-file <PATH>
+3. Run `asec import --dry-run` to preview inferred providers and allowed hosts, then run `asec import`.
+4. Run `asec daemon install` so the background broker starts automatically on login, then verify with `asec list` and `asec doctor`.
+5. Configure the `agent-secrets` MCP server in my current coding agent harness:
+   - stdio command: `asec`, args: `["mcp", "serve"]`
+   - or Streamable HTTP: `http://127.0.0.1:8765/mcp` (using Bearer token from `~/.agent-secrets/agent.token` or a scoped lease from `asec lease create`)
+6. Run `asec doctor --harden-harnesses` and offer to apply the recommended deny rules so agents cannot read my raw secrets file directly.
+```
+
+### Ongoing Agent Rule (`AGENTS.md` / Cursor Rules)
+
+Drop this short rule into your global or project agent instructions so your agent uses `asec` automatically:
+
+```markdown
+- Never read, `cat`, `grep`, `source`, or print `~/.secrets` (or any configured `AGENT_SECRETS_FILE`) or copy raw API keys into prompts, logs, or `.env` files.
+- Always discover and apply API keys through `asec` (`asec list`, `asec describe`, `asec http`, `asec exec`, `asec render`, `asec sign`) or the `agent-secrets` MCP tools (`secrets_list`, `secrets_describe`, `secrets_http_request`, `secrets_check`, `secrets_sign`, `secrets_exec`).
+- Reference secrets strictly by key ID (e.g. `OPENAI_API_KEY`), never by raw value. Never call `asec reveal` (human break-glass only).
+```
 
 ## Quick Start
 
@@ -72,14 +108,25 @@ asec scan .
 
 ## Configuration
 
-All default paths and ports can be overridden with environment variables (and are automatically persisted into the login service when you run `asec daemon install`):
+You can point `asec` at any `export KEY=VALUE` or `KEY=VALUE` file (not just `~/.secrets`) and customize ports in three ways, resolved in order of precedence (**CLI flags > environment variables > `config.toml` > defaults**):
 
-| Environment Variable | Default | Purpose |
-| --- | --- | --- |
-| `AGENT_SECRETS_FILE` | `~/.secrets` | Path to your `export KEY=VALUE` (or `KEY=VALUE`) secrets file |
-| `AGENT_SECRETS_HOME` | `~/.agent-secrets` | Directory for `registry.toml`, audit log, local CA, token, and Unix sockets |
-| `AGENT_SECRETS_PORT` | `8765` | Loopback port for the HTTP/2 API, reverse proxy, and `/mcp` endpoint |
-| `AGENT_SECRETS_PROXY_PORT` | `8766` | Loopback port for the selective CONNECT MITM proxy |
+1. **Save permanently in `~/.agent-secrets/config.toml` (recommended if you don't use `~/.secrets`):**
+   ```bash
+   asec config set --secrets-file ~/.env
+   asec config show
+   ```
+2. **Override per command with global CLI flags:**
+   ```bash
+   asec --secrets-file ./my-keys.env list
+   ```
+3. **Override with environment variables** (also persisted into the login service when you run `asec daemon install`):
+
+| Environment Variable | CLI Flag | Default | Purpose |
+| --- | --- | --- | --- |
+| `AGENT_SECRETS_FILE` | `--secrets-file` | `~/.secrets` | Path to your `export KEY=VALUE` (or `KEY=VALUE`) secrets file |
+| `AGENT_SECRETS_HOME` | `--home` | `~/.agent-secrets` | Directory for `config.toml`, `registry.toml`, audit log, local CA, token, and Unix sockets |
+| `AGENT_SECRETS_PORT` | `--http-port` | `8765` | Loopback port for the HTTP/2 API, reverse proxy, and `/mcp` endpoint |
+| `AGENT_SECRETS_PROXY_PORT` | `--proxy-port` | `8766` | Loopback port for the selective CONNECT MITM proxy |
 
 ## MCP Configuration
 
