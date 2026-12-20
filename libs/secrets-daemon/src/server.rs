@@ -9,6 +9,8 @@ use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{any, delete, get, post};
 use axum::{Json, Router};
+use base64::Engine;
+use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
 use chrono::{Duration, Utc};
 use hyper_util::rt::{TokioExecutor, TokioIo};
 use hyper_util::server::conn::auto as hyper_auto;
@@ -19,6 +21,7 @@ use secrets_mcp::{SecretListFilter, build_streamable_http_service};
 use secrets_proxy::broker::{BrokerHttpRequest, CallerContext, run_healthcheck};
 use secrets_proxy::exec::ExecRequest;
 use secrets_proxy::mitm::{MitmProxyContext, serve_mitm_proxy};
+use secrets_proxy::render::RenderExecRequest;
 use secrets_proxy::reverse::forward_reverse_proxy;
 use secrets_proxy::sign::{SignAlgorithm, SignatureEncoding};
 use secrets_registry::{
@@ -42,7 +45,7 @@ fn err_resp(status: StatusCode, msg: impl Into<String>) -> Response {
     (status, Json(ApiErrorBody { error: msg.into() })).into_response()
 }
 
-fn extract_bearer(headers: &HeaderMap) -> Option<String> {
+pub fn extract_bearer(headers: &HeaderMap) -> Option<String> {
     if let Some(v) = headers
         .get("x-agent-secrets-token")
         .and_then(|v| v.to_str().ok())
@@ -60,6 +63,29 @@ fn extract_bearer(headers: &HeaderMap) -> Option<String> {
                 .or_else(|| s.strip_prefix("bearer "))
         })
         .map(|s| s.trim().to_string())
+}
+
+/// Validates loopback `Host` header (DNS-rebinding defense) and rejects browser `Origin` headers (CSRF defense).
+pub fn check_loopback_and_origin(headers: &HeaderMap) -> Result<(), (StatusCode, String)> {
+    if headers.contains_key(http::header::ORIGIN) {
+        return Err((
+            StatusCode::FORBIDDEN,
+            "cross-origin browser requests are blocked by agent-secrets".into(),
+        ));
+    }
+    if let Some(host_val) = headers
+        .get(http::header::HOST)
+        .and_then(|v| v.to_str().ok())
+    {
+        let clean = secrets_policy::strip_port(host_val);
+        if !matches!(clean, "127.0.0.1" | "localhost" | "::1") {
+            return Err((
+                StatusCode::FORBIDDEN,
+                format!("non-loopback Host header '{clean}' rejected"),
+            ));
+        }
+    }
+    Ok(())
 }
 
 fn caller_from_headers(
@@ -83,6 +109,174 @@ fn caller_from_headers(
     }
 }
 
+fn extract_proxy_secret_id(path: &str) -> Option<&str> {
+    let rest = path.strip_prefix("/v1/proxy/")?;
+    let seg = rest.split('/').next().unwrap_or("");
+    if seg.is_empty() { None } else { Some(seg) }
+}
+
+/// Extracts a session-bound placeholder token (`as_ph_...`) sent by an SDK targeting
+/// `/v1/proxy/{secret_id}/...` via Bearer auth, secret-specific header (e.g. `x-api-key`,
+/// `x-goog-api-key`), Basic auth password, or configured query parameter.
+fn extract_proxy_placeholder(
+    meta: Option<&SecretMeta>,
+    headers: &HeaderMap,
+    query: Option<&str>,
+) -> Option<String> {
+    if let Some(tok) = extract_bearer(headers)
+        && tok.starts_with("as_ph_")
+    {
+        return Some(tok);
+    }
+
+    if let Some(meta) = meta {
+        match &meta.binding.injection {
+            InjectionSpec::Header { name, prefix } => {
+                if let Some(raw) = headers.get(name.as_str()).and_then(|v| v.to_str().ok()) {
+                    let stripped = match prefix.as_deref() {
+                        Some(p) => raw.strip_prefix(p).unwrap_or(raw),
+                        None => raw,
+                    }
+                    .trim();
+                    if stripped.starts_with("as_ph_") {
+                        return Some(stripped.to_string());
+                    }
+                }
+            }
+            InjectionSpec::Basic { .. } | InjectionSpec::BasicSecret { .. } => {
+                if let Some(auth) = headers
+                    .get(http::header::AUTHORIZATION)
+                    .and_then(|v| v.to_str().ok())
+                    .and_then(|s| {
+                        s.strip_prefix("Basic ")
+                            .or_else(|| s.strip_prefix("basic "))
+                    })
+                    && let Ok(decoded) = BASE64_STANDARD.decode(auth.trim())
+                    && let Ok(pair) = String::from_utf8(decoded)
+                    && let Some((_, pass)) = pair.split_once(':')
+                    && pass.starts_with("as_ph_")
+                {
+                    return Some(pass.to_string());
+                }
+            }
+            InjectionSpec::Query { param } => {
+                if let Some(q) = query {
+                    for (k, v) in url::form_urlencoded::parse(q.as_bytes()) {
+                        if k == param.as_str() && v.starts_with("as_ph_") {
+                            return Some(v.into_owned());
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    // Fallback scan across common SDK auth headers so cross-secret placeholder misuse
+    // (e.g. sending an Anthropic `x-api-key: as_ph_...` to `/v1/proxy/STRIPE_API_KEY`)
+    // is still caught and explicitly denied with 403 + audit log.
+    for header_name in [
+        "x-api-key",
+        "x-goog-api-key",
+        "api-key",
+        "authorization",
+        "x-subscription-token",
+    ] {
+        if let Some(raw) = headers.get(header_name).and_then(|v| v.to_str().ok()) {
+            let trimmed = raw.trim();
+            if trimmed.starts_with("as_ph_") {
+                return Some(trimmed.to_string());
+            }
+        }
+    }
+    None
+}
+
+enum ReverseProxyAuth {
+    Broker(Option<secrets_registry::LeaseRecord>),
+    Placeholder(
+        secrets_proxy::mitm::PlaceholderEntry,
+        Option<secrets_registry::LeaseRecord>,
+    ),
+}
+
+fn authenticate_reverse_proxy(
+    state: &DaemonState,
+    secret_id: &str,
+    headers: &HeaderMap,
+    query: Option<&str>,
+    require_auth: bool,
+    audit_mismatch: bool,
+) -> Result<ReverseProxyAuth, (StatusCode, String)> {
+    let bearer = extract_bearer(headers);
+    if let Some(ref tok) = bearer {
+        if tok == &state.default_tcp_token {
+            return Ok(ReverseProxyAuth::Broker(None));
+        }
+        if !tok.starts_with("as_ph_") {
+            return state
+                .resolve_lease(Some(tok))
+                .map(ReverseProxyAuth::Broker)
+                .map_err(|e| (StatusCode::UNAUTHORIZED, e));
+        }
+    }
+
+    let meta = state.get_secret_meta(secret_id, None);
+    if let Some(ph) = extract_proxy_placeholder(meta.as_ref(), headers, query) {
+        let Some(entry) = state.placeholders.lookup(&ph) else {
+            return Err((
+                StatusCode::UNAUTHORIZED,
+                "invalid or expired placeholder token".into(),
+            ));
+        };
+        if !state.is_session_lease_valid(&entry.session_id) {
+            return Err((
+                StatusCode::UNAUTHORIZED,
+                format!("lease '{}' is no longer active", entry.session_id),
+            ));
+        }
+        if entry.secret_id != secret_id {
+            let reason = format!(
+                "placeholder token is bound to '{}', not '{}'",
+                entry.secret_id, secret_id
+            );
+            if audit_mismatch {
+                let _ = state.audit.record(NewAuditEvent {
+                    session_id: entry.session_id.clone(),
+                    caller: entry.caller.clone(),
+                    pid: None,
+                    secret_id: Some(secret_id.to_string()),
+                    action: "reverse_proxy".into(),
+                    target_host: None,
+                    method: None,
+                    path: Some(format!("/v1/proxy/{secret_id}")),
+                    decision: AuditDecision::Deny,
+                    reason: reason.clone(),
+                    status_code: Some(403),
+                    scrubbed_count: 0,
+                    latency_ms: 0,
+                });
+            }
+            return Err((StatusCode::FORBIDDEN, reason));
+        }
+        let lease = if entry.session_id.starts_with("lease_") {
+            state.get_lease_by_id(&entry.session_id)
+        } else {
+            None
+        };
+        return Ok(ReverseProxyAuth::Placeholder(entry, lease));
+    }
+
+    if require_auth {
+        Err((
+            StatusCode::UNAUTHORIZED,
+            "missing Bearer or placeholder token (use lease token, ~/.agent-secrets/agent.token, or session placeholder)".into(),
+        ))
+    } else {
+        Ok(ReverseProxyAuth::Broker(None))
+    }
+}
+
 /// Middleware enforcing loopback-only Host, browser Origin rejection (anti-CSRF/DNS-rebinding),
 /// and Bearer token authentication on the TCP Agent listener.
 async fn tcp_security_guard(
@@ -90,27 +284,9 @@ async fn tcp_security_guard(
     req: Request<Body>,
     next: Next,
 ) -> Response {
-    // 1. Reject any browser Origin header (CSRF defense).
-    if req.headers().contains_key(http::header::ORIGIN) {
-        return err_resp(
-            StatusCode::FORBIDDEN,
-            "cross-origin browser requests are blocked by agent-secrets",
-        );
-    }
-
-    // 2. Enforce loopback Host header (DNS rebinding defense).
-    if let Some(host_val) = req
-        .headers()
-        .get(http::header::HOST)
-        .and_then(|v| v.to_str().ok())
-    {
-        let clean = secrets_policy::strip_port(host_val);
-        if !matches!(clean, "127.0.0.1" | "localhost" | "::1") {
-            return err_resp(
-                StatusCode::FORBIDDEN,
-                format!("non-loopback Host header '{clean}' rejected"),
-            );
-        }
+    // 1-2. Reject browser Origin headers (CSRF) and non-loopback Host headers (DNS rebinding).
+    if let Err((status, msg)) = check_loopback_and_origin(req.headers()) {
+        return err_resp(status, msg);
     }
 
     // 3. `/healthz` is readable on loopback without a token for lightweight health probes.
@@ -119,7 +295,24 @@ async fn tcp_security_guard(
         return next.run(req).await;
     }
 
-    // 4. Require valid Bearer token (local agent token, active lease, or active placeholder on /v1/proxy/).
+    // 4. Reverse proxy routes accept either broker/lease Bearer tokens OR a placeholder token
+    // strictly bound to the exact `{secret_id}` in `/v1/proxy/{secret_id}/...` (including
+    // SDK-specific headers such as `x-api-key` for Anthropic or `x-goog-api-key` for Gemini).
+    if let Some(target_secret_id) = extract_proxy_secret_id(path) {
+        return match authenticate_reverse_proxy(
+            &state,
+            target_secret_id,
+            req.headers(),
+            req.uri().query(),
+            true,
+            true,
+        ) {
+            Ok(_) => next.run(req).await,
+            Err((status, msg)) => err_resp(status, msg),
+        };
+    }
+
+    // 5. All other routes require a valid Bearer token (local agent token or active lease).
     let Some(token) = extract_bearer(req.headers()) else {
         return err_resp(
             StatusCode::UNAUTHORIZED,
@@ -132,15 +325,6 @@ async fn tcp_security_guard(
     }
     if state.resolve_lease(Some(&token)).is_ok() {
         return next.run(req).await;
-    }
-    // Allow session-bound placeholder tokens (`as_ph_...`) on reverse-proxy routes so SDKs
-    // configured with `OPENAI_API_KEY=as_ph_...` + `OPENAI_BASE_URL=.../v1/proxy/OPENAI_API_KEY`
-    // work with zero extra headers.
-    if path.starts_with("/v1/proxy/") && token.starts_with("as_ph_") {
-        let active = state.placeholders.active_entries();
-        if active.iter().any(|e| e.token == token) {
-            return next.run(req).await;
-        }
     }
 
     err_resp(StatusCode::UNAUTHORIZED, "invalid or expired bearer token")
@@ -182,8 +366,13 @@ async fn agent_describe_secret(
     }
 }
 
-async fn agent_list_profiles(State(state): State<DaemonState>) -> Json<Vec<ExecProfile>> {
-    Json(state.list_profiles())
+async fn agent_list_profiles(State(state): State<DaemonState>, headers: HeaderMap) -> Response {
+    let token = extract_bearer(&headers);
+    let lease = match state.resolve_lease(token.as_deref()) {
+        Ok(l) => l,
+        Err(e) => return err_resp(StatusCode::UNAUTHORIZED, e),
+    };
+    Json(state.list_profiles_filtered(lease.as_ref())).into_response()
 }
 
 async fn agent_http_broker(
@@ -273,6 +462,53 @@ async fn agent_exec(
         Err(msg) => {
             let status = if msg.starts_with("policy denied:") {
                 StatusCode::FORBIDDEN
+            } else {
+                StatusCode::BAD_REQUEST
+            };
+            err_resp(status, msg)
+        }
+    }
+}
+
+async fn agent_verify_token(State(state): State<DaemonState>, headers: HeaderMap) -> Response {
+    let Some(token) = extract_bearer(&headers) else {
+        return err_resp(
+            StatusCode::UNAUTHORIZED,
+            "missing Bearer token (use lease token or ~/.agent-secrets/agent.token)",
+        );
+    };
+    match state.resolve_lease(Some(&token)) {
+        Ok(lease) => Json(serde_json::json!({
+            "valid": true,
+            "lease_id": lease.map(|l| l.id)
+        }))
+        .into_response(),
+        Err(e) => err_resp(StatusCode::UNAUTHORIZED, e),
+    }
+}
+
+async fn agent_render(
+    State(state): State<DaemonState>,
+    headers: HeaderMap,
+    Json(req): Json<RenderExecRequest>,
+) -> Response {
+    let token = extract_bearer(&headers);
+    let lease = match state.resolve_lease(token.as_deref()) {
+        Ok(l) => l,
+        Err(e) => return err_resp(StatusCode::UNAUTHORIZED, e),
+    };
+    let session_id = lease
+        .as_ref()
+        .map(|l| l.id.clone())
+        .unwrap_or_else(|| "local".into());
+    let caller = caller_from_headers(&headers, session_id, "agent-render");
+    match state.render_for_caller(&req, lease.as_ref(), &caller).await {
+        Ok(resp) => Json(resp).into_response(),
+        Err(msg) => {
+            let status = if msg.starts_with("policy denied:") {
+                StatusCode::FORBIDDEN
+            } else if msg.contains("not found") {
+                StatusCode::NOT_FOUND
             } else {
                 StatusCode::BAD_REQUEST
             };
@@ -377,13 +613,26 @@ async fn agent_reverse_proxy(
 ) -> Response {
     let headers = req.headers().clone();
     let query = req.uri().query().map(str::to_string);
-    let token = extract_bearer(&headers);
-    let lease = match token.as_deref() {
-        Some(t) if t.starts_with("as_ph_") => None,
-        other => match state.resolve_lease(other) {
-            Ok(l) => l,
-            Err(e) => return err_resp(StatusCode::UNAUTHORIZED, e),
-        },
+    let auth = match authenticate_reverse_proxy(
+        &state,
+        &secret_id,
+        &headers,
+        query.as_deref(),
+        false,
+        true,
+    ) {
+        Ok(a) => a,
+        Err((status, msg)) => return err_resp(status, msg),
+    };
+    let (lease, session_id, default_caller) = match auth {
+        ReverseProxyAuth::Broker(l) => {
+            let sid = l
+                .as_ref()
+                .map(|x| x.id.clone())
+                .unwrap_or_else(|| "local".into());
+            (l, sid, "reverse-proxy".to_string())
+        }
+        ReverseProxyAuth::Placeholder(entry, l) => (l, entry.session_id, entry.caller),
     };
     let Some(meta) = state.get_secret_meta(&secret_id, lease.as_ref()) else {
         return err_resp(
@@ -395,11 +644,7 @@ async fn agent_reverse_proxy(
         Ok(b) => b.to_vec(),
         Err(e) => return err_resp(StatusCode::BAD_REQUEST, format!("body read error: {e}")),
     };
-    let session_id = lease
-        .as_ref()
-        .map(|l| l.id.clone())
-        .unwrap_or_else(|| "local".into());
-    let caller = caller_from_headers(&headers, session_id, "reverse-proxy");
+    let caller = caller_from_headers(&headers, session_id, &default_caller);
     match forward_reverse_proxy(
         &meta,
         method,
@@ -761,11 +1006,17 @@ async fn admin_set_status(
         entry.lifecycle.updated_at = Utc::now();
         let meta_clone = entry.clone();
 
+        // If disabled or revoked, invalidate active placeholders for this secret.
+        if matches!(req.status, SecretStatus::Disabled | SecretStatus::Revoked) {
+            state.placeholders.revoke_by_secret(&id);
+        }
+
         // If revoked, also revoke active leases explicitly referencing this secret.
         if req.status == SecretStatus::Revoked {
             for lease in reg.data.leases.values_mut() {
                 if lease.secrets.iter().any(|s| s == &id) {
                     lease.revoked = true;
+                    state.placeholders.revoke_by_session(&lease.id);
                 }
             }
         }
@@ -782,6 +1033,7 @@ async fn admin_delete_secret(
     State(state): State<DaemonState>,
     AxumPath(id): AxumPath<String>,
 ) -> Response {
+    state.placeholders.revoke_by_secret(&id);
     let removed_store = match state.store.remove(&id) {
         Ok(b) => b,
         Err(e) => return err_resp(StatusCode::BAD_REQUEST, e.to_string()),
@@ -979,6 +1231,7 @@ async fn admin_revoke_lease(
         return err_resp(StatusCode::NOT_FOUND, format!("lease '{id}' not found"));
     };
     lease.revoked = true;
+    state.placeholders.revoke_by_session(&id);
     let summary = lease.sanitized();
     let _ = reg.save();
     Json(summary).into_response()
@@ -1032,6 +1285,122 @@ async fn admin_reveal(
     .into_response()
 }
 
+#[derive(Debug, Serialize, Deserialize)]
+pub struct GitCredentialRequest {
+    pub host: String,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub struct GitCredentialResponse {
+    pub found: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub username: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub password: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub secret_id: Option<String>,
+}
+
+async fn admin_git_credential(
+    State(state): State<DaemonState>,
+    Json(req): Json<GitCredentialRequest>,
+) -> Response {
+    let host = req.host.trim().to_string();
+    if host.is_empty() {
+        return Json(GitCredentialResponse {
+            found: false,
+            username: None,
+            password: None,
+            secret_id: None,
+        })
+        .into_response();
+    }
+    if state.is_panic_locked() {
+        let _ = state.audit.record(NewAuditEvent {
+            session_id: "admin".into(),
+            caller: "git-credential".into(),
+            pid: None,
+            secret_id: None,
+            action: "git_credential".into(),
+            target_host: Some(host),
+            method: Some("get".into()),
+            path: None,
+            decision: AuditDecision::Deny,
+            reason: "daemon is locked by panic killswitch".into(),
+            status_code: Some(403),
+            scrubbed_count: 0,
+            latency_ms: 0,
+        });
+        return err_resp(
+            StatusCode::FORBIDDEN,
+            "daemon is locked by panic killswitch",
+        );
+    }
+
+    let metas = state.all_secret_metas();
+    for meta in metas.values() {
+        let is_git_provider = matches!(meta.provider.as_str(), "github" | "gitlab" | "bitbucket")
+            || meta
+                .tags
+                .iter()
+                .any(|t| t.eq_ignore_ascii_case("git") || t.eq_ignore_ascii_case("scm"));
+        if !is_git_provider {
+            continue;
+        }
+        if meta.lifecycle.status != SecretStatus::Active
+            && meta.lifecycle.status != SecretStatus::Deprecated
+        {
+            continue;
+        }
+        if meta.is_expired() {
+            continue;
+        }
+        if !secrets_policy::host_matches_allowlist(&host, &meta.binding.allowed_hosts) {
+            continue;
+        }
+        if let Some(secret) = state.store.get(&meta.id) {
+            let username = match &meta.binding.injection {
+                InjectionSpec::Basic { username } => username.clone(),
+                _ => match meta.provider.as_str() {
+                    "gitlab" => "oauth2".to_string(),
+                    "bitbucket" => "x-token-auth".to_string(),
+                    _ => "x-access-token".to_string(),
+                },
+            };
+            let _ = state.audit.record(NewAuditEvent {
+                session_id: "admin".into(),
+                caller: "git-credential".into(),
+                pid: None,
+                secret_id: Some(meta.id.clone()),
+                action: "git_credential".into(),
+                target_host: Some(host),
+                method: Some("get".into()),
+                path: None,
+                decision: AuditDecision::Allow,
+                reason: format!("issued git credential via provider '{}'", meta.provider),
+                status_code: Some(200),
+                scrubbed_count: 0,
+                latency_ms: 0,
+            });
+            return Json(GitCredentialResponse {
+                found: true,
+                username: Some(username),
+                password: Some(secret.expose_secret().to_string()),
+                secret_id: Some(meta.id.clone()),
+            })
+            .into_response();
+        }
+    }
+
+    Json(GitCredentialResponse {
+        found: false,
+        username: None,
+        password: None,
+        secret_id: None,
+    })
+    .into_response()
+}
+
 async fn admin_verify_audit(State(state): State<DaemonState>) -> Response {
     match state.audit.verify_chain() {
         Ok(v) => Json::<ChainVerification>(v).into_response(),
@@ -1070,12 +1439,14 @@ pub fn build_agent_router(state: DaemonState, with_tcp_guard: bool) -> Router {
 
     let router = Router::new()
         .route("/healthz", get(healthz))
+        .route("/v1/auth/verify", get(agent_verify_token))
         .route("/v1/secrets", get(agent_list_secrets))
         .route("/v1/secrets/{id}", get(agent_describe_secret))
         .route("/v1/profiles", get(agent_list_profiles))
         .route("/v1/http", post(agent_http_broker))
         .route("/v1/sign", post(agent_sign))
         .route("/v1/exec", post(agent_exec))
+        .route("/v1/render", post(agent_render))
         .route("/v1/check", post(agent_check).get(agent_check))
         .route("/v1/placeholders", post(agent_mint_placeholders))
         .route("/v1/audit", get(agent_audit))
@@ -1114,6 +1485,7 @@ pub fn build_admin_router(state: DaemonState) -> Router {
         .route("/admin/v1/panic", post(admin_panic))
         .route("/admin/v1/unpanic", post(admin_unpanic))
         .route("/admin/v1/reveal/{id}", post(admin_reveal))
+        .route("/admin/v1/git-credential", post(admin_git_credential))
         .route("/admin/v1/audit/verify", get(admin_verify_audit))
         .route("/admin/v1/reload", post(admin_reload))
         .route("/admin/v1/shutdown", post(admin_shutdown))

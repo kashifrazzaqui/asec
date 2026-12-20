@@ -87,6 +87,32 @@ impl PlaceholderTable {
         guard.clear();
     }
 
+    pub fn lookup(&self, token: &str) -> Option<PlaceholderEntry> {
+        let now = Utc::now();
+        let mut guard = self
+            .entries
+            .write()
+            .expect("placeholder write lock poisoned");
+        guard.retain(|_, e| e.expires_at > now);
+        guard.get(token).cloned()
+    }
+
+    pub fn revoke_by_session(&self, session_id: &str) {
+        let mut guard = self
+            .entries
+            .write()
+            .expect("placeholder write lock poisoned");
+        guard.retain(|_, e| e.session_id != session_id);
+    }
+
+    pub fn revoke_by_secret(&self, secret_id: &str) {
+        let mut guard = self
+            .entries
+            .write()
+            .expect("placeholder write lock poisoned");
+        guard.retain(|_, e| e.secret_id != secret_id);
+    }
+
     pub fn active_entries(&self) -> Vec<PlaceholderEntry> {
         let now = Utc::now();
         let mut guard = self
@@ -160,12 +186,23 @@ impl LocalCa {
         // Build combined CA bundle (system public roots + our local CA) so clients using
         // SSL_CERT_FILE / REQUESTS_CA_BUNDLE trust both passthrough public sites and MITM hosts.
         let mut combined = String::new();
+        let mut candidate_bundles: Vec<PathBuf> = Vec::new();
+        if let Some(env_ca) = std::env::var_os("SSL_CERT_FILE").map(PathBuf::from)
+            && env_ca != bundle_path
+        {
+            candidate_bundles.push(env_ca);
+        }
         for sys_bundle in [
             "/etc/ssl/cert.pem",
             "/etc/ssl/certs/ca-certificates.crt",
             "/etc/pki/tls/certs/ca-bundle.crt",
+            "/etc/ssl/ca-bundle.pem",
+            "/etc/ssl/certs/ca-bundle.crt",
         ] {
-            if let Ok(sys_pem) = fs::read_to_string(sys_bundle) {
+            candidate_bundles.push(PathBuf::from(sys_bundle));
+        }
+        for sys_bundle in candidate_bundles {
+            if let Ok(sys_pem) = fs::read_to_string(&sys_bundle) {
                 combined.push_str(&sys_pem);
                 if !combined.ends_with('\n') {
                     combined.push('\n');

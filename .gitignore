@@ -1,7 +1,7 @@
 /target
-Cargo.lock
 *.sock
 *.lock
+!Cargo.lock
 *.log
 .DS_Store
 .env

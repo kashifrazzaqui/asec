@@ -5,7 +5,7 @@ use futures::StreamExt;
 use http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode};
 use secrets_audit::{AuditDecision, AuditLog, NewAuditEvent};
 use secrets_policy::evaluate_http;
-use secrets_registry::{AccessMode, LeaseRecord, SecretMeta};
+use secrets_registry::{AccessMode, InjectionSpec, LeaseRecord, SecretMeta};
 use secrets_scrubber::Scrubber;
 use secrets_store::SecretStore;
 use url::Url;
@@ -133,12 +133,35 @@ pub async fn forward_reverse_proxy(
         .ok_or_else(|| ProxyError::SecretNotFound(meta.id.clone()))?;
 
     let mut out_headers = HeaderMap::new();
+    let custom_auth_header = match &meta.binding.injection {
+        InjectionSpec::Header { name, .. } => Some(name.to_ascii_lowercase()),
+        _ => None,
+    };
     for (k, v) in incoming_headers {
         let lower = k.as_str().to_ascii_lowercase();
         if STRIP_REQUEST_HEADERS.contains(&lower.as_str()) {
             continue;
         }
+        if custom_auth_header.as_deref() == Some(lower.as_str()) {
+            continue;
+        }
         out_headers.insert(k.clone(), v.clone());
+    }
+
+    // If credentials are injected via query param, strip any incoming placeholder param of the same name.
+    if let InjectionSpec::Query { param } = &meta.binding.injection {
+        let kept: Vec<(String, String)> = target_url
+            .query_pairs()
+            .filter(|(k, _)| k.as_ref() != param.as_str())
+            .map(|(k, v)| (k.into_owned(), v.into_owned()))
+            .collect();
+        target_url.set_query(None);
+        if !kept.is_empty() {
+            let mut pairs = target_url.query_pairs_mut();
+            for (k, v) in kept {
+                pairs.append_pair(&k, &v);
+            }
+        }
     }
 
     apply_injection(

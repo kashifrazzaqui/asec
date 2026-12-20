@@ -3,7 +3,7 @@ name = "secrets-mcp"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
-license.workspace = true
+license-file.workspace = true
 
 [dependencies]
 secrets-registry.workspace = true
@@ -11,6 +11,7 @@ secrets-audit.workspace = true
 secrets-proxy.workspace = true
 
 rmcp.workspace = true
+http.workspace = true
 schemars.workspace = true
 serde.workspace = true
 serde_json.workspace = true

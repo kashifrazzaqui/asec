@@ -7,20 +7,21 @@ use http::{Method, Request};
 use http_body_util::{BodyExt, Full};
 use hyper_util::rt::TokioIo;
 use secrets_audit::{AuditEntry, ChainVerification};
-use secrets_mcp::{McpBrokerBackend, SecretListFilter};
+use secrets_mcp::{McpBrokerBackend, McpRequestAuth, SecretListFilter};
 use secrets_proxy::broker::{BrokerHttpRequest, BrokerHttpResponse, CheckResult};
 use secrets_proxy::exec::{ExecRequest, ExecResponse};
+use secrets_proxy::render::{RenderExecRequest, RenderExecResponse};
 use secrets_proxy::sign::{SignAlgorithm, SignOutput, SignatureEncoding};
-use secrets_registry::{ExecProfile, LeaseSummary, SecretMeta, SecretStatus};
+use secrets_registry::{ExecMode, ExecProfile, LeaseSummary, SecretMeta, SecretStatus};
 use serde::de::DeserializeOwned;
 use tokio::net::UnixStream;
 
 use crate::lifecycle::ensure_daemon_running;
 use crate::paths::DaemonPaths;
 use crate::server::{
-    ApiErrorBody, CreateLeaseRequest, CreateLeaseResponse, ImportRequest, ImportResponse,
-    RevealResponse, RotateSecretRequest, RotateSecretResponse, SetStatusRequest,
-    UpdatePolicyRequest, UpsertSecretRequest,
+    ApiErrorBody, CreateLeaseRequest, CreateLeaseResponse, GitCredentialRequest,
+    GitCredentialResponse, ImportRequest, ImportResponse, RevealResponse, RotateSecretRequest,
+    RotateSecretResponse, SetStatusRequest, UpdatePolicyRequest, UpsertSecretRequest,
 };
 use crate::state::{HealthResponse, PlaceholderMintResponse};
 
@@ -181,6 +182,26 @@ impl DaemonClient {
     pub async fn exec(&self, req: &ExecRequest) -> anyhow::Result<ExecResponse> {
         self.agent_json(Method::POST, "/v1/exec", Some(serde_json::to_value(req)?))
             .await
+    }
+
+    pub async fn render(&self, req: &RenderExecRequest) -> anyhow::Result<RenderExecResponse> {
+        self.agent_json(Method::POST, "/v1/render", Some(serde_json::to_value(req)?))
+            .await
+    }
+
+    pub async fn verify_token(&self, token: &str) -> anyhow::Result<bool> {
+        self.maybe_start().await?;
+        let res: anyhow::Result<serde_json::Value> = uds_json_request(
+            &self.paths.agent_sock,
+            Method::GET,
+            "/v1/auth/verify",
+            None,
+            Some(token),
+            &self.caller,
+            Duration::from_secs(5),
+        )
+        .await;
+        Ok(res.is_ok())
     }
 
     pub async fn check(&self, secret_id: Option<&str>) -> anyhow::Result<Vec<CheckResult>> {
@@ -349,6 +370,17 @@ impl DaemonClient {
             .await
     }
 
+    pub async fn admin_git_credential(&self, host: &str) -> anyhow::Result<GitCredentialResponse> {
+        self.admin_json(
+            Method::POST,
+            "/admin/v1/git-credential",
+            Some(serde_json::to_value(GitCredentialRequest {
+                host: host.to_string(),
+            })?),
+        )
+        .await
+    }
+
     pub async fn admin_verify_audit(&self) -> anyhow::Result<ChainVerification> {
         self.admin_json(Method::GET, "/admin/v1/audit/verify", None)
             .await
@@ -371,38 +403,68 @@ impl DaemonClient {
         )
         .await
     }
+    fn with_mcp_auth(&self, auth: &McpRequestAuth) -> Self {
+        let mut scoped = self.clone();
+        if auth.bearer_token.is_some() {
+            scoped.lease_token = auth.bearer_token.clone();
+        }
+        if let Some(ref c) = auth.caller {
+            scoped.caller = c.clone();
+        }
+        scoped
+    }
 }
 
 #[async_trait]
 impl McpBrokerBackend for DaemonClient {
-    async fn list_secrets(&self, filter: SecretListFilter) -> Result<Vec<SecretMeta>, String> {
-        DaemonClient::list_secrets(self, &filter)
+    async fn list_secrets(
+        &self,
+        filter: SecretListFilter,
+        auth: &McpRequestAuth,
+    ) -> Result<Vec<SecretMeta>, String> {
+        self.with_mcp_auth(auth)
+            .list_secrets(&filter)
             .await
             .map_err(|e| e.to_string())
     }
 
-    async fn describe_secret(&self, secret_id: &str) -> Result<Option<SecretMeta>, String> {
-        match DaemonClient::describe_secret(self, secret_id).await {
+    async fn describe_secret(
+        &self,
+        secret_id: &str,
+        auth: &McpRequestAuth,
+    ) -> Result<Option<SecretMeta>, String> {
+        match self.with_mcp_auth(auth).describe_secret(secret_id).await {
             Ok(meta) => Ok(Some(meta)),
             Err(e) if e.to_string().contains("not found") => Ok(None),
             Err(e) => Err(e.to_string()),
         }
     }
 
-    async fn list_profiles(&self) -> Result<Vec<ExecProfile>, String> {
-        DaemonClient::list_profiles(self)
+    async fn list_profiles(&self, auth: &McpRequestAuth) -> Result<Vec<ExecProfile>, String> {
+        self.with_mcp_auth(auth)
+            .list_profiles()
             .await
             .map_err(|e| e.to_string())
     }
 
-    async fn http_request(&self, req: BrokerHttpRequest) -> Result<BrokerHttpResponse, String> {
-        DaemonClient::http_request(self, &req)
+    async fn http_request(
+        &self,
+        req: BrokerHttpRequest,
+        auth: &McpRequestAuth,
+    ) -> Result<BrokerHttpResponse, String> {
+        self.with_mcp_auth(auth)
+            .http_request(&req)
             .await
             .map_err(|e| e.to_string())
     }
 
-    async fn check_secrets(&self, secret_id: Option<&str>) -> Result<Vec<CheckResult>, String> {
-        DaemonClient::check(self, secret_id)
+    async fn check_secrets(
+        &self,
+        secret_id: Option<&str>,
+        auth: &McpRequestAuth,
+    ) -> Result<Vec<CheckResult>, String> {
+        self.with_mcp_auth(auth)
+            .check(secret_id)
             .await
             .map_err(|e| e.to_string())
     }
@@ -413,8 +475,10 @@ impl McpBrokerBackend for DaemonClient {
         algorithm: SignAlgorithm,
         encoding: SignatureEncoding,
         payload: &str,
+        auth: &McpRequestAuth,
     ) -> Result<SignOutput, String> {
-        DaemonClient::sign(self, secret_id, algorithm, encoding, payload)
+        self.with_mcp_auth(auth)
+            .sign(secret_id, algorithm, encoding, payload)
             .await
             .map_err(|e| e.to_string())
     }
@@ -424,24 +488,20 @@ impl McpBrokerBackend for DaemonClient {
         profile_name: &str,
         command: Vec<String>,
         stdin: Option<String>,
+        auth: &McpRequestAuth,
     ) -> Result<ExecResponse, String> {
-        let profiles = DaemonClient::list_profiles(self)
-            .await
-            .map_err(|e| e.to_string())?;
-        let profile = profiles
-            .into_iter()
-            .find(|p| p.name == profile_name)
-            .ok_or_else(|| format!("profile '{profile_name}' not found"))?;
         let req = ExecRequest {
-            secrets: profile.secrets,
-            env_map: profile.env_map,
-            mode: profile.mode,
+            secrets: Vec::new(),
+            profile: Some(profile_name.to_string()),
+            env_map: std::collections::BTreeMap::new(),
+            mode: ExecMode::Auto,
             command,
             cwd: None,
             stdin,
             timeout_secs: Some(60),
         };
-        DaemonClient::exec(self, &req)
+        self.with_mcp_auth(auth)
+            .exec(&req)
             .await
             .map_err(|e| e.to_string())
     }
@@ -451,8 +511,10 @@ impl McpBrokerBackend for DaemonClient {
         limit: usize,
         secret_id: Option<&str>,
         denied_only: bool,
+        auth: &McpRequestAuth,
     ) -> Result<Vec<AuditEntry>, String> {
-        DaemonClient::audit(self, limit, secret_id, denied_only)
+        self.with_mcp_auth(auth)
+            .audit(limit, secret_id, denied_only)
             .await
             .map_err(|e| e.to_string())
     }

@@ -4,18 +4,24 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::Arc;
 
+use axum::body::Body;
+use axum::extract::State;
+use axum::http::{Request, StatusCode};
+use axum::middleware::{self, Next};
+use axum::response::{IntoResponse, Response};
 use clap::{Args, Parser, Subcommand, ValueEnum};
-use secrets_daemon::lifecycle::{install_launchd_agent, uninstall_launchd_agent};
+use secrets_daemon::lifecycle::{install_background_service, uninstall_background_service};
 use secrets_daemon::server::{
-    CreateLeaseRequest, RotateSecretRequest, UpdatePolicyRequest, UpsertSecretRequest, start_daemon,
+    ApiErrorBody, CreateLeaseRequest, RotateSecretRequest, UpdatePolicyRequest,
+    UpsertSecretRequest, check_loopback_and_origin, extract_bearer, start_daemon,
 };
 use secrets_daemon::{DaemonClient, DaemonPaths, DaemonState};
 use secrets_mcp::{SecretListFilter, build_streamable_http_service, serve_stdio};
 use secrets_proxy::broker::{BrokerHttpRequest, ExtraSecretBinding};
 use secrets_proxy::exec::ExecRequest;
-use secrets_proxy::render::render_to_ephemeral_file;
+use secrets_proxy::render::RenderExecRequest;
 use secrets_proxy::sign::{SignAlgorithm, SignatureEncoding};
-use secrets_registry::{ExecMode, ExecProfile, InjectionSpec, Registry, SecretStatus};
+use secrets_registry::{ExecMode, ExecProfile, InjectionSpec, SecretStatus};
 use secrets_scrubber::Scrubber;
 use secrets_store::SecretStore;
 use tokio_util::sync::CancellationToken;
@@ -283,7 +289,7 @@ pub enum McpTransport {
 
 #[derive(Subcommand, Debug)]
 pub enum DaemonCommands {
-    /// Run the daemon in the foreground (used by auto-start and launchd)
+    /// Run the daemon in the foreground (used by auto-start, launchd, and systemd)
     Run,
     /// Start the daemon in the background if not already running
     Start,
@@ -296,9 +302,9 @@ pub enum DaemonCommands {
         #[arg(long)]
         json: bool,
     },
-    /// Install a macOS LaunchAgent so the daemon stays running from login onward
+    /// Install a background login service (macOS LaunchAgent or Linux systemd user unit)
     Install,
-    /// Remove the macOS LaunchAgent
+    /// Remove the installed background login service
     Uninstall,
     /// Print recent lines from the daemon log
     Logs {
@@ -644,37 +650,18 @@ pub async fn run_cli() -> anyhow::Result<()> {
             Ok(())
         }
         Commands::Exec {
-            mut secrets,
+            secrets,
             profile,
             mode,
             timeout,
             command,
         } => {
-            let mut env_map = BTreeMap::new();
-            let mut effective_mode: ExecMode = mode.into();
-
-            if let Some(prof_name) = profile {
-                let profiles = client.list_profiles().await?;
-                let prof = profiles
-                    .into_iter()
-                    .find(|p| p.name == prof_name)
-                    .ok_or_else(|| anyhow::anyhow!("profile '{prof_name}' not found"))?;
-                for s in prof.secrets {
-                    if !secrets.contains(&s) {
-                        secrets.push(s);
-                    }
-                }
-                env_map = prof.env_map;
-                if matches!(mode, CliExecMode::Auto) {
-                    effective_mode = prof.mode;
-                }
-            }
-
             let resp = client
                 .exec(&ExecRequest {
                     secrets,
-                    env_map,
-                    mode: effective_mode,
+                    profile,
+                    env_map: BTreeMap::new(),
+                    mode: mode.into(),
                     command,
                     cwd: std::env::current_dir()
                         .ok()
@@ -699,28 +686,29 @@ pub async fn run_cli() -> anyhow::Result<()> {
             as_env,
             command,
         } => {
-            // Ensure daemon is synced, render locally to an ephemeral 0600 temp file, run child,
-            // scrub output, and unlink temp file immediately on drop.
-            let _ = client.ensure_started().await?;
-            let store = SecretStore::load(&paths.secrets_file)?;
-            let reg = Registry::load(&paths.registry_file)?;
-            let scrubber = Scrubber::from_secrets(&store.all_for_scrubbing());
-            let (tmp, _keys) =
-                render_to_ephemeral_file(&input, &reg.data.secrets, &store, None, false)?;
-
-            let output = Command::new(&command[0])
-                .args(&command[1..])
-                .env(&as_env, tmp.path())
-                .output()?;
-            drop(tmp);
-
-            let out = scrubber.scrub_text(&String::from_utf8_lossy(&output.stdout));
-            let err = scrubber.scrub_text(&String::from_utf8_lossy(&output.stderr));
-            io::stdout().write_all(out.text.as_bytes())?;
-            io::stderr().write_all(err.text.as_bytes())?;
-            let code = output.status.code().unwrap_or(1);
-            if code != 0 {
-                std::process::exit(code);
+            let cwd = std::env::current_dir().ok();
+            let resolved_input = if input.is_relative() {
+                cwd.as_ref().map(|d| d.join(&input)).unwrap_or(input)
+            } else {
+                input
+            };
+            let resp = client
+                .render(&RenderExecRequest {
+                    template_path: resolved_input.to_string_lossy().into_owned(),
+                    as_env,
+                    command,
+                    cwd: cwd.map(|p| p.to_string_lossy().into_owned()),
+                    stdin: None,
+                    timeout_secs: None,
+                })
+                .await?;
+            for w in &resp.warnings {
+                eprintln!("warning: {w}");
+            }
+            io::stdout().write_all(resp.stdout.as_bytes())?;
+            io::stderr().write_all(resp.stderr.as_bytes())?;
+            if resp.exit_code != 0 {
+                std::process::exit(resp.exit_code);
             }
             Ok(())
         }
@@ -1179,7 +1167,7 @@ pub async fn run_cli() -> anyhow::Result<()> {
             }
             Ok(())
         }
-        Commands::GitCredential { action } => handle_git_credential(&action, &paths).await,
+        Commands::GitCredential { action } => handle_git_credential(&action, &client).await,
     }
 }
 
@@ -1253,15 +1241,19 @@ async fn handle_daemon(
             }
         }
         DaemonCommands::Install => {
-            let plist = install_launchd_agent(&paths, &exe)?;
-            println!("Installed macOS LaunchAgent at {}", plist.display());
+            let installed = install_background_service(&paths, &exe)?;
+            println!(
+                "Installed {} at {}",
+                installed.manager,
+                installed.path.display()
+            );
             Ok(())
         }
         DaemonCommands::Uninstall => {
-            if uninstall_launchd_agent()? {
-                println!("Removed macOS LaunchAgent.");
+            if let Some(manager) = uninstall_background_service()? {
+                println!("Removed {manager}.");
             } else {
-                println!("No LaunchAgent installed.");
+                println!("No background service installed.");
             }
             Ok(())
         }
@@ -1281,21 +1273,55 @@ async fn handle_daemon(
     }
 }
 
+async fn standalone_mcp_tcp_guard(
+    State(client): State<DaemonClient>,
+    req: Request<Body>,
+    next: Next,
+) -> Response {
+    if let Err((status, msg)) = check_loopback_and_origin(req.headers()) {
+        return (status, axum::Json(ApiErrorBody { error: msg })).into_response();
+    }
+    let Some(token) = extract_bearer(req.headers()) else {
+        return (
+            StatusCode::UNAUTHORIZED,
+            axum::Json(ApiErrorBody {
+                error: "missing Bearer token (use lease token or ~/.agent-secrets/agent.token)"
+                    .into(),
+            }),
+        )
+            .into_response();
+    };
+    match client.verify_token(&token).await {
+        Ok(true) => next.run(req).await,
+        _ => (
+            StatusCode::UNAUTHORIZED,
+            axum::Json(ApiErrorBody {
+                error: "invalid or expired bearer token".into(),
+            }),
+        )
+            .into_response(),
+    }
+}
+
 async fn handle_mcp(action: McpCommands, client: DaemonClient) -> anyhow::Result<()> {
     match action {
         McpCommands::Serve { transport, port } => {
             // Auto-start daemon immediately so MCP calls never stall on first tool invocation.
             let _ = client.ensure_started().await?;
+            let guard_client = client.clone().with_caller("mcp-http-guard");
             let backend = Arc::new(client.with_caller("mcp"));
             match transport {
                 McpTransport::Stdio => serve_stdio(backend).await,
                 McpTransport::Http => {
                     let shutdown = CancellationToken::new();
                     let svc = build_streamable_http_service(backend, shutdown.clone());
-                    let app = axum::Router::new().nest_service("/mcp", svc);
+                    let app = axum::Router::new().nest_service("/mcp", svc).layer(
+                        middleware::from_fn_with_state(guard_client, standalone_mcp_tcp_guard),
+                    );
                     let listener = tokio::net::TcpListener::bind(("127.0.0.1", port)).await?;
+                    let addr = listener.local_addr()?;
                     eprintln!(
-                        "agent-secrets MCP 2026-07-28 Streamable HTTP listening at http://127.0.0.1:{port}/mcp"
+                        "agent-secrets MCP 2026-07-28 Streamable HTTP listening at http://{addr}/mcp (Bearer token required)"
                     );
                     axum::serve(listener, app).await?;
                     Ok(())
@@ -1366,11 +1392,24 @@ async fn run_doctor(
         println!(
             r#"{{
   "permissions": {{
-    "deny": ["Read(~/.secrets)", "Bash(cat *~/.secrets*)", "Bash(source *~/.secrets*)"]
+    "deny": [
+      "Read(~/.secrets)",
+      "Bash(cat *~/.secrets*)",
+      "Bash(source *~/.secrets*)",
+      "Bash(asec reveal *)"
+    ]
   }}
 }}"#
         );
-        println!("\n2. MCP config (stdio — auto-starts daemon):");
+        println!("\n2. OpenAI Codex CLI (~/.codex/config.toml):");
+        println!(
+            r#"[mcp_servers.agent-secrets]
+command = "asec"
+args = ["mcp", "serve"]
+
+# Keep Codex sandbox enabled (read-only/workspace-write) so ~/.secrets is outside workspace roots."#
+        );
+        println!("\n3. Cursor (~/.cursor/mcp.json + workspace .cursorignore):");
         println!(
             r#"{{
   "mcpServers": {{
@@ -1379,10 +1418,11 @@ async fn run_doctor(
       "args": ["mcp", "serve"]
     }}
   }}
-}}"#
+}}
+# Also add `.env*` and `**/.secrets` to your `.cursorignore`."#
         );
         println!(
-            "\n3. Streamable HTTP MCP (always-on daemon): {}\n   Header: Authorization: Bearer $(cat {})",
+            "\n4. Streamable HTTP MCP (always-on daemon): {}\n   Header: Authorization: Bearer $(cat {})",
             health.mcp_endpoint,
             paths.agent_token_file.display()
         );
@@ -1421,7 +1461,7 @@ fn run_sandbox(paths: &DaemonPaths, command: &[String]) -> anyhow::Result<()> {
     }
 }
 
-async fn handle_git_credential(action: &str, paths: &DaemonPaths) -> anyhow::Result<()> {
+async fn handle_git_credential(action: &str, client: &DaemonClient) -> anyhow::Result<()> {
     if action != "get" {
         return Ok(());
     }
@@ -1438,19 +1478,12 @@ async fn handle_git_credential(action: &str, paths: &DaemonPaths) -> anyhow::Res
     if host.is_empty() {
         return Ok(());
     }
-    let store = SecretStore::load(&paths.secrets_file)?;
-    let reg = Registry::load(&paths.registry_file)?;
-    for meta in reg.data.secrets.values() {
-        if meta.lifecycle.status == SecretStatus::Active
-            && secrets_policy::host_matches_allowlist(&host, &meta.binding.allowed_hosts)
-            && meta.provider == "github"
-            && let Some(secret) = store.get(&meta.id)
-        {
-            use secrecy::ExposeSecret;
-            println!("username=x-access-token");
-            println!("password={}", secret.expose_secret());
-            return Ok(());
-        }
+    let resp = client.admin_git_credential(&host).await?;
+    if resp.found
+        && let (Some(username), Some(password)) = (resp.username, resp.password)
+    {
+        println!("username={username}");
+        println!("password={password}");
     }
     Ok(())
 }
@@ -1512,10 +1545,50 @@ fn copy_to_clipboard(value: &str) -> anyhow::Result<()> {
         }
         Ok(())
     }
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(target_os = "linux")]
+    {
+        let mut candidates: Vec<(&str, &[&str])> = Vec::new();
+        if std::env::var_os("WAYLAND_DISPLAY").is_some() {
+            candidates.push(("wl-copy", &[]));
+        }
+        candidates.push(("xclip", &["-selection", "clipboard"]));
+        candidates.push(("xsel", &["--clipboard", "--input"]));
+        if std::env::var_os("WAYLAND_DISPLAY").is_none() {
+            candidates.push(("wl-copy", &[]));
+        }
+
+        let mut last_err: Option<String> = None;
+        for (bin, args) in candidates {
+            match Command::new(bin).args(args).stdin(Stdio::piped()).spawn() {
+                Ok(mut child) => {
+                    if let Some(mut stdin) = child.stdin.take() {
+                        stdin.write_all(value.as_bytes())?;
+                    }
+                    let status = child.wait()?;
+                    if status.success() {
+                        return Ok(());
+                    }
+                    last_err = Some(format!("{bin} exited with status {:?}", status.code()));
+                }
+                Err(err) if err.kind() == io::ErrorKind::NotFound => continue,
+                Err(err) => {
+                    last_err = Some(format!("{bin}: {err}"));
+                }
+            }
+        }
+        anyhow::bail!(
+            "no working Linux clipboard utility found (tried wl-copy, xclip, xsel){}",
+            last_err
+                .map(|e| format!("; last error: {e}"))
+                .unwrap_or_default()
+        );
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
     {
         let _ = value;
-        anyhow::bail!("--clipboard is currently supported on macOS via pbcopy");
+        anyhow::bail!(
+            "--clipboard is currently supported on macOS (pbcopy) and Linux (wl-copy/xclip/xsel)"
+        );
     }
 }
 

@@ -32,33 +32,60 @@ pub struct SecretListFilter {
     pub query: Option<String>,
 }
 
+#[derive(Debug, Clone, Default)]
+pub struct McpRequestAuth {
+    /// Bearer token forwarded from HTTP transport (`Authorization: Bearer ...` or `x-agent-secrets-token`).
+    pub bearer_token: Option<String>,
+    /// Optional caller label forwarded from `x-agent-caller`.
+    pub caller: Option<String>,
+}
+
 /// Zero-raw-secret backend interface implemented by either the in-process daemon state
-/// (for Streamable HTTP `/mcp`) or the UDS daemon client (for `asec mcp serve` stdio).
+/// (for Streamable HTTP `/mcp`) or the UDS daemon client (for `asec mcp serve` stdio/HTTP).
 #[async_trait]
 pub trait McpBrokerBackend: Send + Sync + 'static {
-    async fn list_secrets(&self, filter: SecretListFilter) -> Result<Vec<SecretMeta>, String>;
-    async fn describe_secret(&self, secret_id: &str) -> Result<Option<SecretMeta>, String>;
-    async fn list_profiles(&self) -> Result<Vec<ExecProfile>, String>;
-    async fn http_request(&self, req: BrokerHttpRequest) -> Result<BrokerHttpResponse, String>;
-    async fn check_secrets(&self, secret_id: Option<&str>) -> Result<Vec<CheckResult>, String>;
+    async fn list_secrets(
+        &self,
+        filter: SecretListFilter,
+        auth: &McpRequestAuth,
+    ) -> Result<Vec<SecretMeta>, String>;
+    async fn describe_secret(
+        &self,
+        secret_id: &str,
+        auth: &McpRequestAuth,
+    ) -> Result<Option<SecretMeta>, String>;
+    async fn list_profiles(&self, auth: &McpRequestAuth) -> Result<Vec<ExecProfile>, String>;
+    async fn http_request(
+        &self,
+        req: BrokerHttpRequest,
+        auth: &McpRequestAuth,
+    ) -> Result<BrokerHttpResponse, String>;
+    async fn check_secrets(
+        &self,
+        secret_id: Option<&str>,
+        auth: &McpRequestAuth,
+    ) -> Result<Vec<CheckResult>, String>;
     async fn sign_payload(
         &self,
         secret_id: &str,
         algorithm: SignAlgorithm,
         encoding: SignatureEncoding,
         payload: &str,
+        auth: &McpRequestAuth,
     ) -> Result<SignOutput, String>;
     async fn exec_profile(
         &self,
         profile_name: &str,
         command: Vec<String>,
         stdin: Option<String>,
+        auth: &McpRequestAuth,
     ) -> Result<ExecResponse, String>;
     async fn audit_recent(
         &self,
         limit: usize,
         secret_id: Option<&str>,
         denied_only: bool,
+        auth: &McpRequestAuth,
     ) -> Result<Vec<AuditEntry>, String>;
     fn subscribe_catalog_changes(&self) -> Option<broadcast::Receiver<()>> {
         None
@@ -294,6 +321,42 @@ fn ok_structured<T: Serialize>(value: &T) -> Result<CallToolResponse, McpError> 
     Ok(CallToolResponse::Complete(CallToolResult::structured(json)))
 }
 
+fn auth_from_context(context: &RequestContext<RoleServer>) -> McpRequestAuth {
+    let Some(parts) = context.extensions.get::<http::request::Parts>() else {
+        return McpRequestAuth::default();
+    };
+    let bearer_token = parts
+        .headers
+        .get("x-agent-secrets-token")
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .or_else(|| {
+            parts
+                .headers
+                .get(http::header::AUTHORIZATION)
+                .and_then(|v| v.to_str().ok())
+                .and_then(|s| {
+                    s.strip_prefix("Bearer ")
+                        .or_else(|| s.strip_prefix("bearer "))
+                })
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+        });
+    let caller = parts
+        .headers
+        .get("x-agent-caller")
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    McpRequestAuth {
+        bearer_token,
+        caller,
+    }
+}
+
 fn tool_error(msg: impl Into<String>) -> Result<CallToolResponse, McpError> {
     Ok(CallToolResponse::Complete(CallToolResult::error(vec![
         ContentBlock::text(msg.into()),
@@ -332,18 +395,22 @@ impl ServerHandler for SecretsMcpServer {
     async fn call_tool(
         &self,
         request: CallToolRequestParams,
-        _context: RequestContext<RoleServer>,
+        context: RequestContext<RoleServer>,
     ) -> Result<CallToolResponse, McpError> {
+        let auth = auth_from_context(&context);
         match request.name.as_ref() {
             "secrets_list" => {
                 let args: ListArgs = parse_args(&request)?;
                 match self
                     .backend
-                    .list_secrets(SecretListFilter {
-                        tag: args.tag,
-                        project: args.project,
-                        query: args.query,
-                    })
+                    .list_secrets(
+                        SecretListFilter {
+                            tag: args.tag,
+                            project: args.project,
+                            query: args.query,
+                        },
+                        &auth,
+                    )
                     .await
                 {
                     Ok(secrets) => {
@@ -355,7 +422,7 @@ impl ServerHandler for SecretsMcpServer {
             }
             "secrets_describe" => {
                 let args: DescribeArgs = parse_args(&request)?;
-                match self.backend.describe_secret(&args.secret_id).await {
+                match self.backend.describe_secret(&args.secret_id, &auth).await {
                     Ok(Some(meta)) => ok_structured(&meta),
                     Ok(None) => tool_error(format!("secret '{}' not found", args.secret_id)),
                     Err(e) => tool_error(e),
@@ -381,14 +448,18 @@ impl ServerHandler for SecretsMcpServer {
                     inject_override,
                     timeout_secs: args.timeout_secs,
                 };
-                match self.backend.http_request(req).await {
+                match self.backend.http_request(req, &auth).await {
                     Ok(resp) => ok_structured(&resp),
                     Err(e) => tool_error(e),
                 }
             }
             "secrets_check" => {
                 let args: CheckArgs = parse_args(&request)?;
-                match self.backend.check_secrets(args.secret_id.as_deref()).await {
+                match self
+                    .backend
+                    .check_secrets(args.secret_id.as_deref(), &auth)
+                    .await
+                {
                     Ok(results) => ok_structured(&CheckListOutput { results }),
                     Err(e) => tool_error(e),
                 }
@@ -402,6 +473,7 @@ impl ServerHandler for SecretsMcpServer {
                         args.algorithm,
                         args.encoding,
                         &args.payload,
+                        &auth,
                     )
                     .await
                 {
@@ -413,7 +485,7 @@ impl ServerHandler for SecretsMcpServer {
                 let args: ExecProfileArgs = parse_args(&request)?;
                 match self
                     .backend
-                    .exec_profile(&args.profile, args.command, args.stdin)
+                    .exec_profile(&args.profile, args.command, args.stdin, &auth)
                     .await
                 {
                     Ok(out) => ok_structured(&out),
@@ -428,6 +500,7 @@ impl ServerHandler for SecretsMcpServer {
                         args.limit.unwrap_or(20),
                         args.secret_id.as_deref(),
                         args.denied_only.unwrap_or(false),
+                        &auth,
                     )
                     .await
                 {
@@ -461,13 +534,14 @@ impl ServerHandler for SecretsMcpServer {
     async fn read_resource(
         &self,
         request: ReadResourceRequestParams,
-        _context: RequestContext<RoleServer>,
+        context: RequestContext<RoleServer>,
     ) -> Result<ReadResourceResponse, McpError> {
+        let auth = auth_from_context(&context);
         match request.uri.as_str() {
             "secrets://catalog" => {
                 let secrets = self
                     .backend
-                    .list_secrets(SecretListFilter::default())
+                    .list_secrets(SecretListFilter::default(), &auth)
                     .await
                     .map_err(|e| McpError::internal_error(e, None))?;
                 let json = serde_json::to_string_pretty(&secrets)
@@ -479,7 +553,7 @@ impl ServerHandler for SecretsMcpServer {
             "secrets://profiles" => {
                 let profiles = self
                     .backend
-                    .list_profiles()
+                    .list_profiles(&auth)
                     .await
                     .map_err(|e| McpError::internal_error(e, None))?;
                 let json = serde_json::to_string_pretty(&profiles)

@@ -770,6 +770,22 @@ pub fn infer_secret_meta(key: &str) -> SecretMeta {
             url: "https://api.github.com/user".into(),
             expect_status: vec![200],
         });
+    } else if upper.contains("GITLAB") || upper.starts_with("GL_") {
+        meta.provider = "gitlab".into();
+        meta.description = "GitLab personal access token".into();
+        meta.tags = vec!["git".into(), "scm".into()];
+        meta.sensitivity = Sensitivity::High;
+        meta.binding.allowed_hosts = vec!["gitlab.com".into()];
+        meta.binding.base_url = Some("https://gitlab.com".into());
+        meta.binding.injection = InjectionSpec::Bearer;
+    } else if upper.contains("BITBUCKET") {
+        meta.provider = "bitbucket".into();
+        meta.description = "Bitbucket API token".into();
+        meta.tags = vec!["git".into(), "scm".into()];
+        meta.sensitivity = Sensitivity::High;
+        meta.binding.allowed_hosts = vec!["bitbucket.org".into(), "api.bitbucket.org".into()];
+        meta.binding.base_url = Some("https://api.bitbucket.org".into());
+        meta.binding.injection = InjectionSpec::Bearer;
     } else if upper.contains("STRIPE") {
         meta.provider = "stripe".into();
         meta.description = "Stripe API key".into();

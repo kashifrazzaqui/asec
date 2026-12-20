@@ -11,7 +11,7 @@ use rand::RngCore;
 use schemars::JsonSchema;
 use secrecy::SecretString;
 use secrets_audit::{AuditDecision, AuditEntry, AuditFilter, AuditLog, NewAuditEvent};
-use secrets_mcp::{McpBrokerBackend, SecretListFilter};
+use secrets_mcp::{McpBrokerBackend, McpRequestAuth, SecretListFilter};
 use secrets_policy::evaluate_sign;
 use secrets_proxy::broker::{
     BrokerHttpRequest, BrokerHttpResponse, CallerContext, CheckResult, execute_broker_http,
@@ -19,6 +19,7 @@ use secrets_proxy::broker::{
 };
 use secrets_proxy::exec::{ExecRequest, ExecResponse, ProxyEnvEndpoints, run_scoped_exec};
 use secrets_proxy::mitm::{LocalCa, PlaceholderTable};
+use secrets_proxy::render::{RenderExecRequest, RenderExecResponse, run_rendered_exec};
 use secrets_proxy::sign::{SignAlgorithm, SignOutput, SignatureEncoding, compute_signature};
 use secrets_registry::{
     AccessMode, ExecMode, ExecProfile, LeaseRecord, LeaseSummary, Registry, SecretMeta,
@@ -183,6 +184,20 @@ impl DaemonState {
         }
     }
 
+    pub fn get_lease_by_id(&self, id: &str) -> Option<LeaseRecord> {
+        let reg = self.registry.read().expect("registry lock");
+        reg.data.leases.get(id).cloned()
+    }
+
+    pub fn is_session_lease_valid(&self, session_id: &str) -> bool {
+        if !session_id.starts_with("lease_") {
+            return true;
+        }
+        self.get_lease_by_id(session_id)
+            .map(|l| l.is_valid())
+            .unwrap_or(false)
+    }
+
     pub fn list_secrets_filtered(
         &self,
         filter: &SecretListFilter,
@@ -246,8 +261,28 @@ impl DaemonState {
     }
 
     pub fn list_profiles(&self) -> Vec<ExecProfile> {
+        self.list_profiles_filtered(None)
+    }
+
+    pub fn list_profiles_filtered(&self, lease: Option<&LeaseRecord>) -> Vec<ExecProfile> {
         let reg = self.registry.read().expect("registry lock");
-        reg.data.profiles.values().cloned().collect()
+        reg.data
+            .profiles
+            .values()
+            .filter(|p| {
+                if let Some(l) = lease
+                    && !l.secrets.is_empty()
+                {
+                    return p
+                        .secrets
+                        .iter()
+                        .chain(p.env_map.values())
+                        .all(|sid| l.secrets.iter().any(|allowed| allowed == sid));
+                }
+                true
+            })
+            .cloned()
+            .collect()
     }
 
     pub fn all_secret_metas(&self) -> BTreeMap<String, SecretMeta> {
@@ -378,17 +413,97 @@ impl DaemonState {
         lease: Option<&LeaseRecord>,
         caller: &CallerContext,
     ) -> Result<ExecResponse, String> {
+        let mut effective_req = req.clone();
+        if let Some(ref profile_name) = req.profile {
+            let profile = {
+                let reg = self.registry.read().expect("registry lock");
+                reg.data
+                    .profiles
+                    .get(profile_name)
+                    .cloned()
+                    .ok_or_else(|| format!("profile '{profile_name}' not found in registry.toml"))?
+            };
+            if effective_req.command.is_empty() {
+                return Err("command must not be empty".into());
+            }
+            if !profile.allowed_commands.is_empty() {
+                let bin = Path::new(&effective_req.command[0])
+                    .file_name()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or(&effective_req.command[0]);
+                if !profile
+                    .allowed_commands
+                    .iter()
+                    .any(|c| c == bin || c == &effective_req.command[0])
+                {
+                    let reason = format!(
+                        "command '{bin}' is not allowed in profile '{profile_name}' (allowed: {})",
+                        profile.allowed_commands.join(", ")
+                    );
+                    let _ = self.audit.record(NewAuditEvent {
+                        session_id: caller.session_id.clone(),
+                        caller: caller.caller.clone(),
+                        pid: caller.pid,
+                        secret_id: profile.secrets.first().cloned(),
+                        action: "exec_profile".into(),
+                        target_host: None,
+                        method: Some(effective_req.command[0].clone()),
+                        path: Some(profile_name.clone()),
+                        decision: AuditDecision::Deny,
+                        reason: reason.clone(),
+                        status_code: None,
+                        scrubbed_count: 0,
+                        latency_ms: 0,
+                    });
+                    return Err(format!("policy denied: {reason}"));
+                }
+            }
+            for s in profile.secrets {
+                if !effective_req.secrets.contains(&s) {
+                    effective_req.secrets.push(s);
+                }
+            }
+            for (k, v) in profile.env_map {
+                effective_req.env_map.entry(k).or_insert(v);
+            }
+            if effective_req.mode == ExecMode::Auto {
+                effective_req.mode = profile.mode;
+            }
+        }
+
         let metas = self.all_secret_metas();
         let scrubber = self.scrubber();
         let ep = self.proxy_endpoints();
         run_scoped_exec(
-            req,
+            &effective_req,
             &metas,
             &self.store,
             &scrubber,
             &self.audit,
             &self.placeholders,
             Some(&ep),
+            lease,
+            self.is_panic_locked(),
+            caller,
+        )
+        .await
+        .map_err(|e| e.to_string())
+    }
+
+    pub async fn render_for_caller(
+        &self,
+        req: &RenderExecRequest,
+        lease: Option<&LeaseRecord>,
+        caller: &CallerContext,
+    ) -> Result<RenderExecResponse, String> {
+        let metas = self.all_secret_metas();
+        let scrubber = self.scrubber();
+        run_rendered_exec(
+            req,
+            &metas,
+            &self.store,
+            &scrubber,
+            &self.audit,
             lease,
             self.is_panic_locked(),
             caller,
@@ -534,38 +649,74 @@ impl DaemonState {
         reg.save().map_err(|e| e.to_string())?;
         Ok((summary, raw_token))
     }
+    fn mcp_lease_and_caller(
+        &self,
+        auth: &McpRequestAuth,
+        default_caller: &str,
+    ) -> Result<(Option<LeaseRecord>, CallerContext), String> {
+        let lease = self.resolve_lease(auth.bearer_token.as_deref())?;
+        let session_id = lease
+            .as_ref()
+            .map(|l| l.id.clone())
+            .unwrap_or_else(|| "mcp-http".into());
+        let caller_name = auth
+            .caller
+            .clone()
+            .or_else(|| lease.as_ref().map(|l| l.caller.clone()))
+            .unwrap_or_else(|| default_caller.to_string());
+        Ok((
+            lease,
+            CallerContext {
+                session_id,
+                caller: caller_name,
+                pid: None,
+            },
+        ))
+    }
 }
 
 #[async_trait]
 impl McpBrokerBackend for DaemonState {
-    async fn list_secrets(&self, filter: SecretListFilter) -> Result<Vec<SecretMeta>, String> {
-        Ok(self.list_secrets_filtered(&filter, None))
+    async fn list_secrets(
+        &self,
+        filter: SecretListFilter,
+        auth: &McpRequestAuth,
+    ) -> Result<Vec<SecretMeta>, String> {
+        let (lease, _) = self.mcp_lease_and_caller(auth, "mcp")?;
+        Ok(self.list_secrets_filtered(&filter, lease.as_ref()))
     }
 
-    async fn describe_secret(&self, secret_id: &str) -> Result<Option<SecretMeta>, String> {
-        Ok(self.get_secret_meta(secret_id, None))
+    async fn describe_secret(
+        &self,
+        secret_id: &str,
+        auth: &McpRequestAuth,
+    ) -> Result<Option<SecretMeta>, String> {
+        let (lease, _) = self.mcp_lease_and_caller(auth, "mcp")?;
+        Ok(self.get_secret_meta(secret_id, lease.as_ref()))
     }
 
-    async fn list_profiles(&self) -> Result<Vec<ExecProfile>, String> {
-        Ok(DaemonState::list_profiles(self))
+    async fn list_profiles(&self, auth: &McpRequestAuth) -> Result<Vec<ExecProfile>, String> {
+        let (lease, _) = self.mcp_lease_and_caller(auth, "mcp")?;
+        Ok(self.list_profiles_filtered(lease.as_ref()))
     }
 
-    async fn http_request(&self, req: BrokerHttpRequest) -> Result<BrokerHttpResponse, String> {
-        let caller = CallerContext {
-            session_id: "mcp-http".into(),
-            caller: "mcp".into(),
-            pid: None,
-        };
-        self.http_for_caller(&req, None, &caller).await
+    async fn http_request(
+        &self,
+        req: BrokerHttpRequest,
+        auth: &McpRequestAuth,
+    ) -> Result<BrokerHttpResponse, String> {
+        let (lease, caller) = self.mcp_lease_and_caller(auth, "mcp")?;
+        self.http_for_caller(&req, lease.as_ref(), &caller).await
     }
 
-    async fn check_secrets(&self, secret_id: Option<&str>) -> Result<Vec<CheckResult>, String> {
-        let caller = CallerContext {
-            session_id: "mcp-http".into(),
-            caller: "mcp".into(),
-            pid: None,
-        };
-        self.check_for_caller(secret_id, None, &caller).await
+    async fn check_secrets(
+        &self,
+        secret_id: Option<&str>,
+        auth: &McpRequestAuth,
+    ) -> Result<Vec<CheckResult>, String> {
+        let (lease, caller) = self.mcp_lease_and_caller(auth, "mcp")?;
+        self.check_for_caller(secret_id, lease.as_ref(), &caller)
+            .await
     }
 
     async fn sign_payload(
@@ -574,13 +725,17 @@ impl McpBrokerBackend for DaemonState {
         algorithm: SignAlgorithm,
         encoding: SignatureEncoding,
         payload: &str,
+        auth: &McpRequestAuth,
     ) -> Result<SignOutput, String> {
-        let caller = CallerContext {
-            session_id: "mcp-http".into(),
-            caller: "mcp".into(),
-            pid: None,
-        };
-        self.sign_for_caller(secret_id, algorithm, encoding, payload, None, &caller)
+        let (lease, caller) = self.mcp_lease_and_caller(auth, "mcp")?;
+        self.sign_for_caller(
+            secret_id,
+            algorithm,
+            encoding,
+            payload,
+            lease.as_ref(),
+            &caller,
+        )
     }
 
     async fn exec_profile(
@@ -588,52 +743,21 @@ impl McpBrokerBackend for DaemonState {
         profile_name: &str,
         command: Vec<String>,
         stdin: Option<String>,
+        auth: &McpRequestAuth,
     ) -> Result<ExecResponse, String> {
-        let profile = {
-            let reg = self.registry.read().expect("registry lock");
-            reg.data
-                .profiles
-                .get(profile_name)
-                .cloned()
-                .ok_or_else(|| format!("profile '{profile_name}' not found in registry.toml"))?
-        };
-        if command.is_empty() {
-            return Err("command must not be empty".into());
-        }
-        if !profile.allowed_commands.is_empty() {
-            let bin = Path::new(&command[0])
-                .file_name()
-                .and_then(|s| s.to_str())
-                .unwrap_or(&command[0]);
-            if !profile
-                .allowed_commands
-                .iter()
-                .any(|c| c == bin || c == &command[0])
-            {
-                return Err(format!(
-                    "command '{bin}' is not allowed in profile '{profile_name}'"
-                ));
-            }
-        }
+        let default_caller = format!("mcp:profile:{profile_name}");
+        let (lease, caller) = self.mcp_lease_and_caller(auth, &default_caller)?;
         let req = ExecRequest {
-            secrets: profile.secrets,
-            env_map: profile.env_map,
-            mode: if profile.mode == ExecMode::Auto {
-                ExecMode::Auto
-            } else {
-                profile.mode
-            },
+            secrets: Vec::new(),
+            profile: Some(profile_name.to_string()),
+            env_map: BTreeMap::new(),
+            mode: ExecMode::Auto,
             command,
             cwd: None,
             stdin,
             timeout_secs: Some(60),
         };
-        let caller = CallerContext {
-            session_id: "mcp-http".into(),
-            caller: format!("mcp:profile:{profile_name}"),
-            pid: None,
-        };
-        self.exec_for_caller(&req, None, &caller).await
+        self.exec_for_caller(&req, lease.as_ref(), &caller).await
     }
 
     async fn audit_recent(
@@ -641,12 +765,14 @@ impl McpBrokerBackend for DaemonState {
         limit: usize,
         secret_id: Option<&str>,
         denied_only: bool,
+        auth: &McpRequestAuth,
     ) -> Result<Vec<AuditEntry>, String> {
+        let (lease, _) = self.mcp_lease_and_caller(auth, "mcp")?;
         self.audit
             .query(&AuditFilter {
                 limit,
                 secret_id: secret_id.map(str::to_string),
-                session_id: None,
+                session_id: lease.map(|l| l.id),
                 denied_only,
             })
             .map_err(|e| e.to_string())
