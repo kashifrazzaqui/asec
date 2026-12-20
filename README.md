@@ -2,7 +2,9 @@
 
 [![License: MITNC-1.0](https://img.shields.io/badge/License-MITNC--1.0-red.svg)](LICENSE)
 
-Local, single-binary Rust credential broker (**CLI**, **HTTP/2 API + Reverse/MITM Proxy**, and **MCP `2026-07-28` server**) that lets AI coding agents and harnesses safely discover and apply API keys stored in `~/.secrets` without ever seeing raw secret values.
+> **Let AI coding agents and scripts use your API keys without ever seeing the raw values — keeping secrets out of prompts, transcripts, and accidental git commits.** You keep your existing secrets file (`~/.secrets` by default, configurable via `AGENT_SECRETS_FILE`), while `asec` injects credentials on the wire, locks each key to its allowed domains, and scrubs accidental leaks from responses and terminal output automatically.
+
+Local, single-binary Rust credential broker shipping a **CLI**, **HTTP/2 API + Reverse/MITM Proxy**, and **MCP `2026-07-28` server**.
 
 ## Key Capabilities
 
@@ -67,6 +69,17 @@ asec doctor --harden-harnesses
 asec audit --verify
 asec scan .
 ```
+
+## Configuration
+
+All default paths and ports can be overridden with environment variables (and are automatically persisted into the login service when you run `asec daemon install`):
+
+| Environment Variable | Default | Purpose |
+| --- | --- | --- |
+| `AGENT_SECRETS_FILE` | `~/.secrets` | Path to your `export KEY=VALUE` (or `KEY=VALUE`) secrets file |
+| `AGENT_SECRETS_HOME` | `~/.agent-secrets` | Directory for `registry.toml`, audit log, local CA, token, and Unix sockets |
+| `AGENT_SECRETS_PORT` | `8765` | Loopback port for the HTTP/2 API, reverse proxy, and `/mcp` endpoint |
+| `AGENT_SECRETS_PROXY_PORT` | `8766` | Loopback port for the selective CONNECT MITM proxy |
 
 ## MCP Configuration
 
