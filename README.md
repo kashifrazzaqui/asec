@@ -9,12 +9,11 @@ Local, single-binary Rust credential broker shipping a **CLI**, **HTTP/2 API + R
 ## How It Works (5-Second Overview)
 
 ```text
-  AI Agent / Script              asec (local daemon)              Upstream API
-  ─────────────────              ───────────────────              ────────────
-  OPENAI_API_KEY=as_ph_9f8a... ──► Checks allowed_hosts       ──► Real sk-live-... injected
-  (never sees real key in RAM)     Blocks evil.example (403)      on the wire over HTTPS
-                                   Scrubs echoed keys in reply ◄── Response
-  Gets clean response + [REDACTED:OPENAI_API_KEY]
+Agent / Script            asec daemon                   Upstream API
+──────────────            ───────────                   ────────────
+sends as_ph_... ────────► checks allowed_hosts ───────► gets real key
+                          swaps in real key             over HTTPS
+gets clean reply ◄─────── redacts echoed keys ◄──────── sends response
 ```
 
 ```bash
