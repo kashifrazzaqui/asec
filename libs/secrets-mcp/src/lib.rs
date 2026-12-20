@@ -376,7 +376,12 @@ impl ServerHandler for SecretsMcpServer {
                 env!("CARGO_PKG_VERSION"),
             ))
             .with_instructions(
-                "Use agent-secrets tools to discover secret IDs and apply API credentials blindly via the local broker. Never request or embed raw API keys; always reference secrets by their ID.",
+                "Use agent-secrets (asec) tools to discover secret IDs and apply credentials blindly via the local broker. \
+                 Never read raw secrets files (~/.secrets or configured AGENT_SECRETS_FILE), never embed raw API keys in prompts/configs, and never call `asec reveal` (human break-glass only). \
+                 Workflows: use `secrets_list`/`secrets_describe` to inspect keys; `secrets_http_request` for single-key HTTP calls (or `asec http <KEY1> <METHOD> <URL> --extra <KEY2>` for multi-key calls); \
+                 `secrets_exec` for named profiles (`secrets://profiles`) or `asec exec -s <KEY> -- <cmd>` for scripts/SDKs (defaults to placeholder proxy mode; use `--mode env` or `--mode fd` for non-HTTP CLIs/databases); \
+                 `asec render` for `{{secret:KEY}}` config templates; and `secrets_sign` for blind HMAC/JWT signing. \
+                 If a key is missing or denied (403), inspect `secrets_describe` and `secrets_audit_recent` (denied_only: true) and ask the user to run `asec import` or `asec policy` instead of bypassing the broker.",
             )
     }
 

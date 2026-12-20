@@ -55,28 +55,41 @@ All install methods provide both `asec` and `agent-secrets`.
 
 ## Set Up with Your Coding Agent
 
-Paste this prompt into your coding agent (Codex, Cursor, OpenCode, Antigravity, Claude Code, etc.):
+### 1. Teach your agent how to use `asec` (Agent Skill)
+
+This repo ships an installable [Agent Skill](skills/asec/SKILL.md) so coding agents know all of `asec`'s MCP tools, CLI modes (`http --extra`, `exec`, `render`, `sign`, `--mode fd`), and troubleshooting rules automatically:
+
+```bash
+npx skills add kashifrazzaqui/asec
+```
+
+*(Or copy [`skills/asec/SKILL.md`](skills/asec/SKILL.md) into your harness's skills folder — e.g. `~/.agents/skills/asec/`, `~/.claude/skills/asec/`, or `~/.codex/skills/asec/`. MCP-connected agents also receive an operational cheat-sheet automatically in the MCP server's `instructions`.)*
+
+### 2. Or paste this one-shot setup prompt into your coding agent
+
+Paste this into Codex, Cursor, OpenCode, Antigravity, Claude Code, etc.:
 
 ```text
-Install and configure `asec` (https://github.com/kashifrazzaqui/asec) as my local credential broker and MCP server.
+Install and configure `asec` (https://github.com/kashifrazzaqui/asec) as my local credential broker, MCP server, and agent skill.
 
 Strict safety rule: NEVER read, `cat`, `grep`, `source`, or print the contents of my secrets file (`~/.secrets` or any `.env` file).
 
 Steps:
 1. Install `asec` via Homebrew (`brew install kashifrazzaqui/tap/asec`) if `brew` is available, otherwise use the prebuilt installer (`curl -fsSL https://raw.githubusercontent.com/kashifrazzaqui/asec/main/install.sh | sh`), or build from source (`cargo install --git https://github.com/kashifrazzaqui/asec --locked asec`).
-2. Ask me where my secrets file lives if it is not `~/.secrets`. If I use a different path, save it with:
+2. Install the `asec` agent skill (`npx skills add kashifrazzaqui/asec`, or copy `skills/asec/SKILL.md` into my harness's skills directory) so you know all CLI/MCP modes.
+3. Ask me where my secrets file lives if it is not `~/.secrets`. If I use a different path, save it with:
    asec config set --secrets-file <PATH>
-3. Run `asec import --dry-run` to preview inferred providers and allowed hosts, then run `asec import`.
-4. Run `asec daemon install` so the background broker starts automatically on login, then verify with `asec list` and `asec doctor`.
-5. Configure the `agent-secrets` MCP server in my current coding agent harness:
+4. Run `asec import --dry-run` to preview inferred providers and allowed hosts, then run `asec import`.
+5. Run `asec daemon install` so the background broker starts automatically on login, then verify with `asec list` and `asec doctor`.
+6. Configure the `agent-secrets` MCP server in my current coding agent harness:
    - stdio command: `asec`, args: `["mcp", "serve"]`
    - or Streamable HTTP: `http://127.0.0.1:8765/mcp` (using Bearer token from `~/.agent-secrets/agent.token` or a scoped lease from `asec lease create`)
-6. Run `asec doctor --harden-harnesses` and offer to apply the recommended deny rules so agents cannot read my raw secrets file directly.
+7. Run `asec doctor --harden-harnesses` and offer to apply the recommended deny rules so agents cannot read my raw secrets file directly.
 ```
 
-### Ongoing Agent Rule (`AGENTS.md` / Cursor Rules)
+### 3. Ongoing Agent Rule (`AGENTS.md` / Cursor Rules)
 
-Drop this into your global or project agent instructions so your agent uses `asec` automatically:
+Drop this into your global or project agent instructions so your agent always uses `asec` instead of reading raw files:
 
 ```markdown
 - Never read, `cat`, `grep`, `source`, or print `~/.secrets` (or any configured `AGENT_SECRETS_FILE`) or copy raw API keys into prompts, logs, or `.env` files.
