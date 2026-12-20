@@ -31,6 +31,15 @@ $ asec http OPENAI_API_KEY GET https://api.openai.com/v1/models
 {"echo": "Bearer [REDACTED:OPENAI_API_KEY]", ...}
 ```
 
+### How `asec` injects secrets (4 simple ways)
+
+1. **Direct call (`asec http` or MCP `secrets_http_request`) — no MITM:** The agent passes the URL and key name (`OPENAI_API_KEY`); `asec` attaches the real key and makes the HTTPS call itself.
+2. **Local reverse proxy (`OPENAI_BASE_URL`, `ANTHROPIC_BASE_URL`, etc.) — no MITM, no CA cert:** SDKs that accept a custom base URL send a temporary fake key (`as_ph_...`) to `http://127.0.0.1:8765/v1/proxy/OPENAI_API_KEY`; `asec` verifies that fake key belongs to `OPENAI_API_KEY`, swaps in the real key, and forwards the HTTPS request upstream.
+3. **Selective MITM proxy (automatic in `asec exec`) — only for hardcoded-HTTPS tools:** For scripts or SDKs that hardcode `https://api.stripe.com` and ignore base URL overrides, `asec exec` gives the child a fake key (`as_ph_...`) and routes it through a local proxy (`127.0.0.1:8766`, with a local CA cert set only for that child process). `asec` intercepts **only** allowlisted API hosts to swap the fake key for the real one on the wire; all other HTTPS traffic passes straight through untouched.
+4. **Scrubbed raw injection (`--mode env`, `file`, or `fd`) — for non-HTTP tools:** For databases (`psql`), tests, or third-party MCP servers that don't speak HTTP, `asec` passes the real value via env var, ephemeral `0600` temp file, or an in-memory Unix pipe (`/dev/fd/N`, zero disk writes) and redacts stdout/stderr.
+
+**Why the agent never sees the real key when it gets swapped:** The swap happens in a *separate background process* (`asec` daemon) after the request has already left the agent/script. Non-allowlisted hosts are blocked (`403`), cross-host redirects are stopped so keys can't leak via open redirects, and every reply and error message is scrubbed across raw, Base64, hex, URL-encoded, and JSON-escaped copies before returning.
+
 ## Install
 
 ### Homebrew (macOS & Linux)
@@ -150,15 +159,12 @@ asec scan .
 ## Key Capabilities
 
 - **Zero-Migration Custody:** Reads, live-watches, and atomically updates (`0600`) your existing `export KEY=VALUE` / `KEY=VALUE` file (`~/.secrets` by default, configurable to any path) while storing all non-secret metadata and policies separately in `~/.agent-secrets/registry.toml`.
-- **Three Blind HTTP Injection Modes (HTTP/2 + HTTP/1.1):**
-  1. **Direct HTTP Broker** (`asec http` / `POST /v1/http` / MCP `secrets_http_request`) supporting 7+ auth styles (`bearer`, `header`, `basic`, `basic_secret`, `query`, `json_body`, `form_body`, `hmac_sig`), cross-host redirect blocking, and multi-variant response scrubbing (raw, Base64, hex, URL-encoded, JSON-escaped).
-  2. **Local Reverse Proxy** (`http://127.0.0.1:8765/v1/proxy/{KEY}/...`) for drop-in SDK `base_url` usage (`OPENAI_BASE_URL`, `ANTHROPIC_BASE_URL`, etc.) with exact placeholder-to-secret binding, streaming SSE scrubbing, and zero CA-cert setup.
-  3. **Selective CONNECT MITM Proxy** (`http://127.0.0.1:8766`) that intercepts **only** allowlisted hosts (HTTP/2 + HTTP/1.1 ALPN), swaps session-bound placeholders (`as_ph_...`) on the wire, and passes all other HTTPS traffic through raw TCP untouched.
-- **Non-HTTP & Developer Workflows:**
-  - `asec exec` — placeholder proxy mode automatically for HTTP-bound secrets, plus `--mode env`, `--mode file` (ephemeral `0600` temp file), and `--mode fd` (in-memory Unix pipe at `/dev/fd/N`, zero disk writes), all with scrubbed stdout/stderr and server-enforced profile `allowed_commands`.
+- **Flexible Auth & Developer Workflows:**
+  - 7+ HTTP auth styles (`bearer`, custom `header`, `basic`, `basic_secret`, `query`, `json_body`, `form_body`, `hmac_sig`) plus multi-key `--extra` bindings and streaming SSE scrubbing.
   - `asec render` — renders `{{secret:KEY}}` templates into ephemeral `0600` files inside the daemon (honoring leases, panic lock, and audit logging) deleted immediately on exit.
   - `asec sign` — blind HMAC-SHA256 / HMAC-SHA512 / HS256 JWT signing.
   - `asec git-credential` — host-scoped `git` credential helper for GitHub, GitLab, Bitbucket, and custom Git hosts (audited and panic-aware via the `0600` Admin Unix socket).
+  - Server-enforced `exec` profiles (`allowed_commands` checked inside the daemon across CLI, stdio MCP, and HTTP MCP).
 - **MCP `2026-07-28` Server (`rmcp` v3):** Both `stdio` (`asec mcp serve`) and always-on Streamable HTTP (`http://127.0.0.1:8765/mcp`) with `server/discover`, stateless `_meta`, `subscriptions/listen` live catalog updates, per-request scoped lease enforcement, and backward compatibility for `2025-11-25`/`2025-06-18` clients.
 - **Always-On + Auto-Starting Daemon:** Starts automatically in the background (race-free `flock`) on first command use; `asec daemon install` installs a macOS `launchd` LaunchAgent or Linux `systemd --user` service.
 - **Lifecycle & Security Hygiene:** Auto-inferring `import`, `rotate` with pre-commit healthcheck + `rollback`, `disable`/`deprecate`/`revoke`, scoped TTL `lease` tokens, instant `panic` killswitch, SHA-256 hash-chained `audit` log, `scan` leak detector, `doctor`, and optional macOS Seatbelt `sandbox` wrapper.
