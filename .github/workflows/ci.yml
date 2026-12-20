@@ -1,0 +1,51 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+env:
+  CARGO_TERM_COLOR: always
+  RUSTFLAGS: "-Dwarnings"
+
+jobs:
+  check:
+    name: ${{ matrix.os }} (Rust ${{ matrix.rust }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            rust: stable
+            run_fmt_clippy: true
+          - os: ubuntu-latest
+            rust: "1.91.0"
+            run_fmt_clippy: false
+          - os: macos-latest
+            rust: stable
+            run_fmt_clippy: true
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ matrix.rust }}
+          components: ${{ matrix.run_fmt_clippy && 'rustfmt,clippy' || '' }}
+
+      - name: Cache Cargo registry & build
+        uses: Swatinem/rust-cache@v2
+
+      - name: Check formatting
+        if: matrix.run_fmt_clippy
+        run: cargo fmt --all -- --check
+
+      - name: Run Clippy
+        if: matrix.run_fmt_clippy
+        run: cargo clippy --workspace --all-targets -- -D warnings
+
+      - name: Run test suite
+        run: cargo test --workspace --locked

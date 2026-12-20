@@ -1,5 +1,7 @@
 # `agent-secrets` (`asec`)
 
+[![License: MITNC-1.0](https://img.shields.io/badge/License-MITNC--1.0-red.svg)](LICENSE)
+
 Local, single-binary Rust credential broker (**CLI**, **HTTP/2 API + Reverse/MITM Proxy**, and **MCP `2026-07-28` server**) that lets AI coding agents and harnesses safely discover and apply API keys stored in `~/.secrets` without ever seeing raw secret values.
 
 ## Key Capabilities
@@ -11,15 +13,22 @@ Local, single-binary Rust credential broker (**CLI**, **HTTP/2 API + Reverse/MIT
   2. **Local Reverse Proxy** (`http://127.0.0.1:8765/v1/proxy/{KEY}/...`) for drop-in SDK `base_url` usage with streaming SSE support and zero CA-cert setup.
   3. **Selective CONNECT MITM Proxy** (`http://127.0.0.1:8766`) that intercepts **only** allowlisted hosts (HTTP/2 + HTTP/1.1 ALPN), swaps session-bound placeholders (`as_ph_...`) on the wire, and passes all other HTTPS traffic through raw TCP untouched.
 - **Discreet Non-HTTP & Developer Workflows:**
-  - `asec exec` — placeholder proxy mode automatically for HTTP-bound secrets, smooth `--mode env|file|fd` with stdout/stderr scrubbing for databases, tests, and wrapping third-party MCP servers (`mcp.json`).
-  - `asec render` — renders `{{secret:KEY}}` templates into ephemeral `0600` temp files deleted immediately on exit.
+  - `asec exec` — placeholder proxy mode automatically for HTTP-bound secrets, smooth `--mode env|file|fd` (`fd` passes secrets over in-memory Unix pipes at `/dev/fd/N` with zero disk writes) with stdout/stderr scrubbing for databases, tests, and wrapping third-party MCP servers (`mcp.json`).
+  - `asec render` — renders `{{secret:KEY}}` templates into ephemeral `0600` temp files inside the daemon (honoring leases, panic lock, and audit logging) deleted immediately on exit.
   - `asec sign` — blind HMAC-SHA256 / HMAC-SHA512 / HS256 JWT signing.
-  - `asec git-credential` — host-scoped `git` credential helper.
-- **MCP `2026-07-28` Server (`rmcp` v3):** Both `stdio` (`asec mcp serve`) and always-on Streamable HTTP (`http://127.0.0.1:8765/mcp`) with `server/discover`, stateless `_meta`, `subscriptions/listen` live catalog updates, JSON Schema 2020-12 `outputSchema`, `ToolAnnotations`, and backward compatibility for `2025-11-25`/`2025-06-18` clients.
-- **Always-On + Auto-Starting Daemon:** Automatically starts in the background (race-free `flock`) the first time any command is run; run `asec daemon install` to install a macOS `launchd` LaunchAgent for persistent availability from login.
+  - `asec git-credential` — host-scoped `git` credential helper for GitHub, GitLab, Bitbucket, and custom Git hosts (audited and panic-aware via the Admin Unix socket).
+- **MCP `2026-07-28` Server (`rmcp` v3):** Both `stdio` (`asec mcp serve`) and always-on Streamable HTTP (`http://127.0.0.1:8765/mcp`) with `server/discover`, stateless `_meta`, `subscriptions/listen` live catalog updates, per-request scoped lease enforcement, JSON Schema 2020-12 `outputSchema`, `ToolAnnotations`, and backward compatibility for `2025-11-25`/`2025-06-18` clients.
+- **Always-On + Auto-Starting Daemon:** Automatically starts in the background (race-free `flock`) the first time any command is run; run `asec daemon install` to install a macOS `launchd` LaunchAgent or Linux `systemd --user` service for persistent availability from login.
 - **Lifecycle & Security Hygiene:** Auto-inferring `import`, `rotate` with pre-commit healthcheck + `rollback`, `disable`/`deprecate`/`revoke`, scoped TTL `lease` tokens, instant `panic` killswitch, SHA-256 hash-chained `audit` log, `scan` leak detector, `doctor`, and optional macOS Seatbelt `sandbox` wrapper.
 
+## Platform Support
+
+- **macOS & Linux:** Full support (`asec daemon install` configures `launchd` on macOS and `systemd --user` on Linux; `--clipboard` uses `pbcopy` on macOS and `wl-copy`/`xclip`/`xsel` on Linux; `asec sandbox` is macOS Seatbelt-only).
+- **Windows:** Not currently supported (the daemon relies on Unix domain sockets, `flock`, and POSIX signals).
+
 ## Install
+
+Requires **Rust 1.91+**.
 
 ```bash
 cargo install --path apps/asec
@@ -35,7 +44,7 @@ Installs both `asec` and `agent-secrets`.
 asec import --dry-run
 asec import
 
-# 2. (Optional) Keep the daemon always running from login onward on macOS
+# 2. (Optional) Keep the daemon always running from login onward (macOS launchd / Linux systemd)
 asec daemon install
 
 # 3. Inspect metadata safely (zero secret values printed)
@@ -79,6 +88,10 @@ asec scan .
 - **Endpoint:** `http://127.0.0.1:8765/mcp`
 - **Auth header:** `Authorization: Bearer <token from ~/.agent-secrets/agent.token or asec lease create>`
 
-## Workspace Architecture
+## Workspace Architecture & Security
 
-See [docs/architecture.md](docs/architecture.md) and [DECISIONS.md](DECISIONS.md).
+See [docs/architecture.md](docs/architecture.md), [DECISIONS.md](DECISIONS.md), and [SECURITY.md](SECURITY.md).
+
+## License
+
+Licensed under the **MIT + NO CLAUDE License (`MITNC-1.0`)** — permissive MIT-style terms for everyone except Anthropic, PBC (see [LICENSE](LICENSE)). Note that `MITNC-1.0` is a source-available license rather than an OSI-approved open-source license.

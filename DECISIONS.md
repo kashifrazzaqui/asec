@@ -80,3 +80,23 @@
 **Why:** Keeps one lightweight daemon hosting the Agent HTTP API, Reverse Proxy, Selective CONNECT MITM Proxy, and Streamable HTTP MCP endpoint (`/mcp`) with live `~/.secrets` reload, zero manual startup friction, and short macOS-safe UDS paths (`~/.agent-secrets/run/*.sock`, well under the 104-byte `sun_path` limit).  
 **Trade-offs:** Requires careful lock/socket-staleness handling and bounded startup health checks (3s timeout).  
 **Revisit if:** Ported to Windows (would use named pipes instead of UDS + `flock`).
+
+---
+
+## 2026-12-20 — Server-Side Enforcement for Profiles, Render, Git Credentials, and MCP Leases
+**Decided by:** User  
+**Chosen:** Route `asec exec --profile`, `asec render` (`/v1/render`), `asec git-credential` (`/admin/v1/git-credential` on Admin UDS only), and per-request MCP HTTP lease tokens through the daemon so all access checks, `allowed_commands`, panic lock, and audit logging happen in one place; bind reverse-proxy placeholders strictly to their exact `secret_id` (supporting custom SDK headers like `x-api-key`)  
+**Alternatives:** Client-side profile/render/git-credential handling; ignoring leases on `/mcp`  
+**Why:** Prevents cross-secret placeholder reuse, stops scoped MCP leases from escalating to all secrets, guarantees `allowed_commands` cannot be bypassed via CLI or stdio MCP, and ensures `asec panic` and audit logging cover `render` and `git-credential` uniformly.  
+**Trade-offs:** `asec render` and `asec git-credential` auto-start/require the local daemon rather than reading `~/.secrets` directly.  
+**Revisit if:** A purely daemonless offline CLI mode is ever required.
+
+---
+
+## 2026-12-20 — Source-Available `MITNC-1.0` License
+**Decided by:** User  
+**Chosen:** License the repository under **MIT + NO CLAUDE License (`MITNC-1.0`)** (`SPDX-License-Identifier: LicenseRef-MITNC-1.0`), configured via `license-file = "LICENSE"` in Cargo workspace metadata  
+**Alternatives:** Standard OSI-approved MIT or Apache-2.0 license  
+**Why:** User preference to grant MIT-style permissions to independent developers and companies while excluding Anthropic, PBC and its models/crawlers.  
+**Trade-offs:** `MITNC-1.0` is source-available rather than OSI-approved open source; GitHub displays it as a custom license and some enterprise dependency scanners flag non-OSI `license-file` entries.  
+**Revisit if:** Broad enterprise adoption or crates.io/ecosystem distribution requires an OSI-approved SPDX license.

@@ -4,7 +4,7 @@
 Implements the Model Context Protocol (**MCP `2026-07-28`** with backward compatibility for `2025-11-25` / `2025-06-18`) server using the official Rust SDK (`rmcp` v3.x) over both `stdio` and Streamable HTTP.
 
 ## Compile-Time Security Invariant
-- `secrets-mcp` has **zero dependency** on `secrets-store` and communicates exclusively through the zero-raw-secret `McpBrokerBackend` trait.
+- `secrets-mcp` has **zero dependency** on `secrets-store` and communicates exclusively through the zero-raw-secret `McpBrokerBackend` trait (forwarding per-request `McpRequestAuth` Bearer/lease headers from HTTP transport).
 - Exposes **no** `get_secret`, `reveal`, `export`, or policy-mutation tool.
 
 ## MCP Surface
