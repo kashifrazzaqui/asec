@@ -100,3 +100,13 @@
 **Why:** User preference to grant MIT-style permissions to independent developers and companies while excluding Anthropic, PBC and its models/crawlers.  
 **Trade-offs:** `MITNC-1.0` is source-available rather than OSI-approved open source; GitHub displays it as a custom license and some enterprise dependency scanners flag non-OSI `license-file` entries.  
 **Revisit if:** Broad enterprise adoption or crates.io/ecosystem distribution requires an OSI-approved SPDX license.
+
+---
+
+## 2026-12-24 — Strictly In-Memory `--cloud-sidecar` Mode, Rolling SSE Scrubber, and Ephemeral Cloud Session APIs
+**Decided by:** User  
+**Chosen:** Add pure in-memory backends across `secrets-store`, `secrets-registry`, `secrets-audit`, and `secrets-proxy` (`LocalCa`), a zero-latency prefix-aware rolling `StreamScrubber` for chunked/SSE reverse-proxy responses, configurable `allowed_gateway_hosts` (supporting IPv6 6PN/TAP gateway addresses while still unconditionally rejecting browser `Origin` headers), atomic session seed/rotate/wipe Admin APIs (`POST /admin/v1/sessions`, `PUT /admin/v1/sessions/{id}/secrets/{key}`, `DELETE /admin/v1/sessions/{id}`), and `asec daemon run --cloud-sidecar` with fail-closed Admin Bearer auth (or `0600` UDS), `/healthz` readiness (`503` while panic-locked), and runtime-toggleable live debug & SSE audit streaming.  
+**Alternatives:** Mount a tmpfs `~/.secrets` file inside each cloud host; run a separate cloud-only broker binary; buffer full SSE responses before scrubbing.  
+**Why:** Running `asec` outside each cloud Firecracker microVM lets the VM hold only opaque `as_ph_...` placeholders while real API keys and short-lived OAuth tokens stay purely in host RAM (zero disk writes, zeroized on wipe/expiry/drop), live secret rotation updates tokens in place without restarting in-VM daemons, and keeping one shared library core lets desktop apps like `kcode` embed the same crates later.  
+**Trade-offs:** In-memory audit logs use a bounded ring buffer (anchored hash chain preserves verification across eviction) and lose state on sidecar restart unless streamed off-host via `/admin/v1/audit/stream`.  
+**Revisit if:** Multi-tenant shared sidecars ever need per-tenant secret key namespacing instead of one sidecar (or disjoint secret IDs) per microVM.

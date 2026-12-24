@@ -105,6 +105,23 @@ impl PlaceholderTable {
         guard.retain(|_, e| e.session_id != session_id);
     }
 
+    /// Updates expiration time for all active placeholders bound to `session_id`
+    /// without changing their opaque token values.
+    pub fn extend_session_expiry(&self, session_id: &str, new_expires_at: DateTime<Utc>) -> usize {
+        let mut guard = self
+            .entries
+            .write()
+            .expect("placeholder write lock poisoned");
+        let mut updated = 0usize;
+        for entry in guard.values_mut() {
+            if entry.session_id == session_id {
+                entry.expires_at = new_expires_at;
+                updated += 1;
+            }
+        }
+        updated
+    }
+
     pub fn revoke_by_secret(&self, secret_id: &str) {
         let mut guard = self
             .entries

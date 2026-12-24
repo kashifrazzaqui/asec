@@ -15,6 +15,10 @@ pub struct DaemonConfig {
     pub http_port: Option<u16>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mitm_port: Option<u16>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bind_addr: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub allowed_gateway_hosts: Option<Vec<String>>,
 }
 
 impl DaemonConfig {
@@ -248,6 +252,8 @@ mod tests {
             secrets_file: Some(dir.path().join("custom.env").to_string_lossy().into_owned()),
             http_port: Some(9123),
             mitm_port: Some(9124),
+            bind_addr: None,
+            allowed_gateway_hosts: None,
         };
         cfg.save(&cfg_path).unwrap();
 

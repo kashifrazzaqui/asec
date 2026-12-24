@@ -331,7 +331,7 @@ impl StreamScrubber {
                 let max_k = buf.len().min(needle.len().saturating_sub(1));
                 for k in (1..=max_k).rev() {
                     let start = buf.len() - k;
-                    if buf[start] == needle[0] && &buf[start..] == &needle[..k] {
+                    if buf[start] == needle[0] && buf[start..] == needle[..k] {
                         earliest_hold = earliest_hold.min(start);
                         break;
                     }
@@ -466,7 +466,7 @@ mod tests {
         let mut ss = scrubber.stream();
         let mut combined = Vec::new();
         let (a, h1) = ss.push(format!("prefix {}", &b64[..6]).as_bytes());
-        let (b, h2) = ss.push(b64[6..15].as_bytes());
+        let (b, h2) = ss.push(&b64.as_bytes()[6..15]);
         let (c, h3) = ss.push(format!("{} suffix", &b64[15..]).as_bytes());
         let (d, h4) = ss.finish();
         combined.extend_from_slice(&a);

@@ -177,6 +177,27 @@ You can point `asec` at any `export KEY=VALUE` or `KEY=VALUE` file (not just `~/
 | `AGENT_SECRETS_PORT` | `--http-port` | `8765` | Loopback port for the HTTP/2 API, reverse proxy, and `/mcp` endpoint |
 | `AGENT_SECRETS_PROXY_PORT` | `--proxy-port` | `8766` | Loopback port for the selective CONNECT MITM proxy |
 
+### Cloud Sidecar Mode (`--cloud-sidecar`)
+
+For cloud / microVM deployments (such as running `asec` outside a Firecracker guest), run strictly in RAM with zero `~/.secrets`, registry, audit, or CA writes on disk:
+
+```bash
+AGENT_SECRETS_ADMIN_TOKEN="<control-plane-token>" \
+  asec daemon run --cloud-sidecar \
+    --bind-addr 172.16.0.1 \
+    --allowed-hosts 127.0.0.1,egress.internal,172.16.0.1 \
+    --public-host egress.internal \
+    --admin-addr 127.0.0.1:8768 \
+    --ready-json
+```
+
+Cloud Admin API endpoints (protected by constant-time Bearer auth on `--admin-addr`, or `0600` `--admin-sock`):
+- `POST /admin/v1/sessions` — atomically validates and seeds scoped secrets + metadata into RAM, returning a scoped lease, bound `as_ph_...` placeholders, advertised proxy URLs, and ephemeral CA PEM (never raw secret values; full rollback on any error).
+- `PUT /admin/v1/sessions/{session_id}/secrets/{key}` — live in-RAM secret value rotation (and optional TTL extension) without dropping active leases or placeholders.
+- `DELETE /admin/v1/sessions/{session_id}` — idempotently revokes leases/placeholders and removes/zeroizes session secrets from RAM.
+- `GET /admin/v1/sessions`, `GET /admin/v1/debug`, `POST /admin/v1/debug/toggle`, `GET /admin/v1/audit/stream` — live session listing, runtime-toggleable sanitized debug snapshot (off by default), and live SSE audit event stream.
+- `GET /healthz` on the Agent plane returns `200 OK` when ready and `503 Service Unavailable` when panic-locked.
+
 ## MCP Configuration
 
 ### `stdio` (auto-starts daemon on first tool call)

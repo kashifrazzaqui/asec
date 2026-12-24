@@ -1,5 +1,6 @@
 use std::collections::BTreeMap;
 use std::io::{self, BufRead, Read, Write};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::Arc;
@@ -10,13 +11,20 @@ use axum::http::{Request, StatusCode};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use clap::{Args, Parser, Subcommand, ValueEnum};
+use secrecy::SecretString;
 use secrets_daemon::lifecycle::{install_background_service, uninstall_background_service};
 use secrets_daemon::server::{
     ApiErrorBody, CreateLeaseRequest, RotateSecretRequest, UpdatePolicyRequest,
-    UpsertSecretRequest, check_loopback_and_origin, extract_bearer, start_daemon,
+    UpsertSecretRequest, check_loopback_and_origin, extract_bearer, start_cloud_sidecar,
+    start_daemon,
+};
+use secrets_daemon::sidecar::{
+    DEFAULT_AUDIT_STREAM_CAPACITY, DEFAULT_MAX_SESSION_TTL_SECS,
+    DEFAULT_SESSION_REAP_INTERVAL_SECS, DEFAULT_SESSION_TTL_SECS, default_allowed_gateway_hosts,
 };
 use secrets_daemon::{
-    DaemonClient, DaemonConfig, DaemonPaths, DaemonState, PathOverrides, tilde_display,
+    AdminListenerConfig, DaemonClient, DaemonConfig, DaemonPaths, DaemonState, PathOverrides,
+    SidecarConfig, tilde_display,
 };
 use secrets_mcp::{SecretListFilter, build_streamable_http_service, serve_stdio};
 use secrets_proxy::broker::{BrokerHttpRequest, ExtraSecretBinding};
@@ -306,10 +314,53 @@ pub enum McpTransport {
     Http,
 }
 
+#[derive(Args, Debug, Default)]
+pub struct DaemonRunArgs {
+    /// Run strictly in-memory cloud sidecar mode (zero ~/.secrets, registry, or disk CA writes)
+    #[arg(long = "cloud-sidecar")]
+    pub cloud_sidecar: bool,
+    /// Bind IP address for Agent HTTP and CONNECT MITM listeners (env: AGENT_SECRETS_BIND_ADDR; default: 127.0.0.1)
+    #[arg(long = "bind-addr")]
+    pub bind_addr: Option<IpAddr>,
+    /// Comma-separated Host headers allowed on the Agent TCP listener (env: AGENT_SECRETS_ALLOWED_HOSTS)
+    #[arg(long = "allowed-hosts")]
+    pub allowed_hosts: Option<String>,
+    /// Public hostname/IP advertised in returned base_urls / proxy_urls / mitm_proxy_url (env: AGENT_SECRETS_PUBLIC_HOST)
+    #[arg(long = "public-host")]
+    pub public_host: Option<String>,
+    /// Authenticated TCP bind address for Admin API in --cloud-sidecar mode (env: AGENT_SECRETS_ADMIN_ADDR; default: 127.0.0.1:8768)
+    #[arg(long = "admin-addr")]
+    pub admin_addr: Option<SocketAddr>,
+    /// Host-local Unix domain socket path for Admin API in --cloud-sidecar mode (env: AGENT_SECRETS_ADMIN_SOCK)
+    #[arg(long = "admin-sock")]
+    pub admin_sock: Option<PathBuf>,
+    /// File containing the Admin Bearer token for --admin-addr (alternative to AGENT_SECRETS_ADMIN_TOKEN env var)
+    #[arg(long = "admin-token-file")]
+    pub admin_token_file: Option<PathBuf>,
+    /// Default TTL in seconds for seeded cloud sessions (env: AGENT_SECRETS_DEFAULT_SESSION_TTL; default: 7200)
+    #[arg(long = "default-session-ttl")]
+    pub default_session_ttl: Option<i64>,
+    /// Maximum TTL in seconds for seeded cloud sessions (env: AGENT_SECRETS_MAX_SESSION_TTL; default: 86400)
+    #[arg(long = "max-session-ttl")]
+    pub max_session_ttl: Option<i64>,
+    /// In-memory audit ring capacity in --cloud-sidecar mode (env: AGENT_SECRETS_AUDIT_CAPACITY; default: 4096)
+    #[arg(long = "audit-capacity")]
+    pub audit_capacity: Option<usize>,
+    /// Expired-session reaper interval in seconds in --cloud-sidecar mode (env: AGENT_SECRETS_REAP_INTERVAL_SECS; default: 30)
+    #[arg(long = "reap-interval-secs")]
+    pub reap_interval_secs: Option<u64>,
+    /// Enable live admin debug snapshot endpoint on startup (env: AGENT_SECRETS_DEBUG; default: false)
+    #[arg(long = "debug")]
+    pub debug: bool,
+    /// Print a single JSON readiness line with bound addresses to stdout once listening (env: AGENT_SECRETS_READY_JSON)
+    #[arg(long = "ready-json")]
+    pub ready_json: bool,
+}
+
 #[derive(Subcommand, Debug)]
 pub enum DaemonCommands {
-    /// Run the daemon in the foreground (used by auto-start, launchd, and systemd)
-    Run,
+    /// Run the daemon in the foreground (used by auto-start, launchd, systemd, and --cloud-sidecar)
+    Run(Box<DaemonRunArgs>),
     /// Start the daemon in the background if not already running
     Start,
     /// Stop the running background daemon cleanly
@@ -510,7 +561,7 @@ pub async fn run_cli() -> anyhow::Result<()> {
     let client = DaemonClient::new(paths.clone(), exe.clone());
 
     match cli.command {
-        Commands::Daemon { action } => handle_daemon(action, paths, exe, client).await,
+        Commands::Daemon { action } => handle_daemon(action, &overrides, paths, exe, client).await,
         Commands::Config { action } => handle_config(action, &overrides, &paths, &client).await,
         Commands::Mcp { action } => handle_mcp(action, client).await,
         Commands::List {
@@ -1306,19 +1357,45 @@ async fn handle_config(
 
 async fn handle_daemon(
     action: DaemonCommands,
+    overrides: &PathOverrides,
     paths: DaemonPaths,
     exe: PathBuf,
     client: DaemonClient,
 ) -> anyhow::Result<()> {
     match action {
-        DaemonCommands::Run => {
+        DaemonCommands::Run(run_args) => {
+            let run_args = *run_args;
+            let cloud_sidecar = run_args.cloud_sidecar || env_bool("AGENT_SECRETS_CLOUD_SIDECAR");
+            if cloud_sidecar {
+                let cfg = resolve_sidecar_config(&run_args, overrides)?;
+                let state = DaemonState::in_memory(&cfg)?;
+                let running = start_cloud_sidecar(state, &cfg).await?;
+
+                let ready_json = run_args.ready_json || env_bool("AGENT_SECRETS_READY_JSON");
+                if ready_json {
+                    let line = serde_json::json!({
+                        "status": "ready",
+                        "mode": "cloud_sidecar",
+                        "pid": std::process::id(),
+                        "http_addr": running.http_addr.to_string(),
+                        "mitm_addr": running.mitm_addr.to_string(),
+                        "admin_addr": running.admin_addr.map(|a| a.to_string()),
+                        "admin_sock": running.admin_sock.as_ref().map(|p| p.display().to_string()),
+                    });
+                    println!("{line}");
+                    let _ = io::stdout().flush();
+                }
+
+                let shutdown = running.state.shutdown.clone();
+                spawn_shutdown_signal_handler(shutdown);
+                running.wait().await;
+                return Ok(());
+            }
+
             let state = DaemonState::load(paths)?;
             let running = start_daemon(state).await?;
             let shutdown = running.state.shutdown.clone();
-            tokio::spawn(async move {
-                let _ = tokio::signal::ctrl_c().await;
-                shutdown.cancel();
-            });
+            spawn_shutdown_signal_handler(shutdown);
             running.wait().await;
             Ok(())
         }
@@ -1735,6 +1812,202 @@ fn split_csv(s: String) -> Vec<String> {
         .map(|part| part.trim().to_string())
         .filter(|part| !part.is_empty())
         .collect()
+}
+
+fn env_bool(key: &str) -> bool {
+    std::env::var(key)
+        .ok()
+        .map(|v| {
+            matches!(
+                v.trim().to_ascii_lowercase().as_str(),
+                "1" | "true" | "yes" | "on"
+            )
+        })
+        .unwrap_or(false)
+}
+
+fn spawn_shutdown_signal_handler(shutdown: CancellationToken) {
+    tokio::spawn(async move {
+        #[cfg(unix)]
+        {
+            use tokio::signal::unix::{SignalKind, signal};
+            let mut sigterm = signal(SignalKind::terminate()).ok();
+            tokio::select! {
+                _ = tokio::signal::ctrl_c() => {}
+                _ = async {
+                    if let Some(ref mut s) = sigterm {
+                        s.recv().await;
+                    } else {
+                        std::future::pending::<()>().await;
+                    }
+                } => {}
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = tokio::signal::ctrl_c().await;
+        }
+        shutdown.cancel();
+    });
+}
+
+fn resolve_sidecar_config(
+    args: &DaemonRunArgs,
+    overrides: &PathOverrides,
+) -> anyhow::Result<SidecarConfig> {
+    let bind_addr = match args.bind_addr {
+        Some(ip) => ip,
+        None => match std::env::var("AGENT_SECRETS_BIND_ADDR").ok() {
+            Some(raw) if !raw.trim().is_empty() => raw
+                .trim()
+                .parse::<IpAddr>()
+                .map_err(|e| anyhow::anyhow!("invalid AGENT_SECRETS_BIND_ADDR '{raw}': {e}"))?,
+            _ => IpAddr::V4(Ipv4Addr::LOCALHOST),
+        },
+    };
+
+    let http_port = overrides
+        .http_port
+        .or_else(|| {
+            std::env::var("AGENT_SECRETS_PORT")
+                .ok()
+                .and_then(|s| s.parse::<u16>().ok())
+        })
+        .unwrap_or(8765);
+
+    let mitm_port = overrides
+        .mitm_port
+        .or_else(|| {
+            std::env::var("AGENT_SECRETS_PROXY_PORT")
+                .ok()
+                .and_then(|s| s.parse::<u16>().ok())
+        })
+        .unwrap_or(8766);
+
+    let allowed_gateway_hosts = args
+        .allowed_hosts
+        .clone()
+        .or_else(|| std::env::var("AGENT_SECRETS_ALLOWED_HOSTS").ok())
+        .map(split_csv)
+        .filter(|hosts| !hosts.is_empty())
+        .unwrap_or_else(default_allowed_gateway_hosts);
+
+    let public_proxy_host = args.public_host.clone().or_else(|| {
+        std::env::var("AGENT_SECRETS_PUBLIC_HOST")
+            .ok()
+            .filter(|s| !s.trim().is_empty())
+    });
+
+    let admin_sock = args.admin_sock.clone().or_else(|| {
+        std::env::var_os("AGENT_SECRETS_ADMIN_SOCK")
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from)
+    });
+
+    let admin_addr = match args.admin_addr {
+        Some(addr) => Some(addr),
+        None => match std::env::var("AGENT_SECRETS_ADMIN_ADDR").ok() {
+            Some(raw) if !raw.trim().is_empty() => {
+                Some(raw.trim().parse::<SocketAddr>().map_err(|e| {
+                    anyhow::anyhow!("invalid AGENT_SECRETS_ADMIN_ADDR '{raw}': {e}")
+                })?)
+            }
+            _ => None,
+        },
+    };
+
+    if admin_sock.is_some() && admin_addr.is_some() {
+        anyhow::bail!("specify either --admin-sock or --admin-addr, not both");
+    }
+
+    let admin_listener = if let Some(sock) = admin_sock {
+        AdminListenerConfig::Uds(sock)
+    } else {
+        let bind = admin_addr.unwrap_or_else(|| SocketAddr::from(([127, 0, 0, 1], 8768)));
+        let token_file = args.admin_token_file.clone().or_else(|| {
+            std::env::var_os("AGENT_SECRETS_ADMIN_TOKEN_FILE")
+                .filter(|v| !v.is_empty())
+                .map(PathBuf::from)
+        });
+        let raw_token = if let Some(path) = token_file {
+            std::fs::read_to_string(&path)
+                .map_err(|e| {
+                    anyhow::anyhow!("failed reading admin token file {}: {e}", path.display())
+                })?
+                .trim()
+                .to_string()
+        } else {
+            std::env::var("AGENT_SECRETS_ADMIN_TOKEN")
+                .unwrap_or_default()
+                .trim()
+                .to_string()
+        };
+        if raw_token.is_empty() {
+            anyhow::bail!(
+                "--cloud-sidecar with TCP admin listener requires AGENT_SECRETS_ADMIN_TOKEN or --admin-token-file (or use --admin-sock for host-local UDS)"
+            );
+        }
+        AdminListenerConfig::Tcp {
+            bind_addr: bind,
+            bearer_token: SecretString::from(raw_token),
+        }
+    };
+
+    let default_session_ttl_secs = args
+        .default_session_ttl
+        .or_else(|| {
+            std::env::var("AGENT_SECRETS_DEFAULT_SESSION_TTL")
+                .ok()
+                .and_then(|s| s.parse::<i64>().ok())
+        })
+        .unwrap_or(DEFAULT_SESSION_TTL_SECS);
+
+    let max_session_ttl_secs = args
+        .max_session_ttl
+        .or_else(|| {
+            std::env::var("AGENT_SECRETS_MAX_SESSION_TTL")
+                .ok()
+                .and_then(|s| s.parse::<i64>().ok())
+        })
+        .unwrap_or(DEFAULT_MAX_SESSION_TTL_SECS);
+
+    let audit_ring_capacity = args
+        .audit_capacity
+        .or_else(|| {
+            std::env::var("AGENT_SECRETS_AUDIT_CAPACITY")
+                .ok()
+                .and_then(|s| s.parse::<usize>().ok())
+        })
+        .unwrap_or(secrets_audit::DEFAULT_IN_MEMORY_CAPACITY);
+
+    let session_reap_interval_secs = args
+        .reap_interval_secs
+        .or_else(|| {
+            std::env::var("AGENT_SECRETS_REAP_INTERVAL_SECS")
+                .ok()
+                .and_then(|s| s.parse::<u64>().ok())
+        })
+        .unwrap_or(DEFAULT_SESSION_REAP_INTERVAL_SECS);
+
+    let debug_enabled = args.debug || env_bool("AGENT_SECRETS_DEBUG");
+
+    let cfg = SidecarConfig {
+        bind_addr,
+        http_port,
+        mitm_port,
+        admin_listener,
+        allowed_gateway_hosts,
+        public_proxy_host,
+        default_session_ttl_secs,
+        max_session_ttl_secs,
+        audit_ring_capacity,
+        audit_stream_capacity: DEFAULT_AUDIT_STREAM_CAPACITY,
+        session_reap_interval_secs,
+        debug_enabled,
+        upstream_extra_ca_pem: None,
+    };
+    cfg.validate().map_err(|e| anyhow::anyhow!(e))?;
+    Ok(cfg)
 }
 
 pub fn parse_ttl_secs(raw: &str) -> anyhow::Result<i64> {

@@ -1,5 +1,5 @@
-use std::net::SocketAddr;
-use std::path::Path;
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use axum::body::Body;
@@ -7,16 +7,17 @@ use axum::extract::{Path as AxumPath, Query, State};
 use axum::http::{HeaderMap, Method, Request, StatusCode};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
-use axum::routing::{any, delete, get, post};
+use axum::routing::{any, delete, get, post, put};
 use axum::{Json, Router};
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
+use bytes::Bytes;
 use chrono::{Duration, Utc};
 use hyper_util::rt::{TokioExecutor, TokioIo};
 use hyper_util::server::conn::auto as hyper_auto;
 use hyper_util::service::TowerToHyperService;
 use secrecy::{ExposeSecret, SecretString};
-use secrets_audit::{AuditDecision, AuditFilter, ChainVerification, NewAuditEvent};
+use secrets_audit::{AuditDecision, AuditEntry, AuditFilter, ChainVerification, NewAuditEvent};
 use secrets_mcp::{SecretListFilter, build_streamable_http_service};
 use secrets_proxy::broker::{BrokerHttpRequest, CallerContext, run_healthcheck};
 use secrets_proxy::exec::ExecRequest;
@@ -26,14 +27,20 @@ use secrets_proxy::reverse::forward_reverse_proxy;
 use secrets_proxy::sign::{SignAlgorithm, SignatureEncoding};
 use secrets_registry::{
     AccessMode, ExecProfile, HealthcheckConfig, InjectionSpec, LeaseSummary, SecretMeta,
-    SecretStatus, infer_secret_meta,
+    SecretStatus, hash_token, infer_secret_meta,
 };
 use secrets_store::validate_key_name;
 use serde::{Deserialize, Serialize};
 use tokio::net::{TcpListener, UnixListener};
+use tokio::sync::broadcast::error::RecvError;
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 
+use crate::paths::DaemonConfig;
+use crate::sidecar::{
+    AdminListenerConfig, DEFAULT_ALLOWED_GATEWAY_HOSTS, DebugToggleRequest, DebugToggleResponse,
+    RotateSessionSecretRequest, SeedSessionRequest, SessionError, SidecarConfig,
+};
 use crate::state::DaemonState;
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -67,6 +74,15 @@ pub fn extract_bearer(headers: &HeaderMap) -> Option<String> {
 
 /// Validates loopback `Host` header (DNS-rebinding defense) and rejects browser `Origin` headers (CSRF defense).
 pub fn check_loopback_and_origin(headers: &HeaderMap) -> Result<(), (StatusCode, String)> {
+    check_gateway_host_and_origin_slices(headers, DEFAULT_ALLOWED_GATEWAY_HOSTS)
+}
+
+/// Validates `Host` against an explicit gateway allowlist (DNS-rebinding defense) and
+/// unconditionally rejects browser `Origin` headers (anti-CSRF).
+pub fn check_gateway_host_and_origin(
+    headers: &HeaderMap,
+    allowed_hosts: &[String],
+) -> Result<(), (StatusCode, String)> {
     if headers.contains_key(http::header::ORIGIN) {
         return Err((
             StatusCode::FORBIDDEN,
@@ -77,8 +93,39 @@ pub fn check_loopback_and_origin(headers: &HeaderMap) -> Result<(), (StatusCode,
         .get(http::header::HOST)
         .and_then(|v| v.to_str().ok())
     {
-        let clean = secrets_policy::strip_port(host_val);
-        if !matches!(clean, "127.0.0.1" | "localhost" | "::1") {
+        let clean = secrets_policy::strip_port(host_val.trim()).to_ascii_lowercase();
+        let allowed = allowed_hosts
+            .iter()
+            .any(|h| secrets_policy::strip_port(h.trim()).eq_ignore_ascii_case(&clean));
+        if !allowed {
+            return Err((
+                StatusCode::FORBIDDEN,
+                format!("Host header '{clean}' is not in allowed_gateway_hosts"),
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn check_gateway_host_and_origin_slices(
+    headers: &HeaderMap,
+    allowed_hosts: &[&str],
+) -> Result<(), (StatusCode, String)> {
+    if headers.contains_key(http::header::ORIGIN) {
+        return Err((
+            StatusCode::FORBIDDEN,
+            "cross-origin browser requests are blocked by agent-secrets".into(),
+        ));
+    }
+    if let Some(host_val) = headers
+        .get(http::header::HOST)
+        .and_then(|v| v.to_str().ok())
+    {
+        let clean = secrets_policy::strip_port(host_val.trim()).to_ascii_lowercase();
+        let allowed = allowed_hosts
+            .iter()
+            .any(|h| secrets_policy::strip_port(h.trim()).eq_ignore_ascii_case(&clean));
+        if !allowed {
             return Err((
                 StatusCode::FORBIDDEN,
                 format!("non-loopback Host header '{clean}' rejected"),
@@ -86,6 +133,16 @@ pub fn check_loopback_and_origin(headers: &HeaderMap) -> Result<(), (StatusCode,
         }
     }
     Ok(())
+}
+
+fn constant_time_token_eq(presented: &str, expected: &str) -> bool {
+    let ha = hash_token(presented);
+    let hb = hash_token(expected);
+    let mut diff = 0u8;
+    for (x, y) in ha.as_bytes().iter().zip(hb.as_bytes().iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0 && ha.len() == hb.len()
 }
 
 fn caller_from_headers(
@@ -210,7 +267,7 @@ fn authenticate_reverse_proxy(
 ) -> Result<ReverseProxyAuth, (StatusCode, String)> {
     let bearer = extract_bearer(headers);
     if let Some(ref tok) = bearer {
-        if tok == &state.default_tcp_token {
+        if !state.cloud_sidecar && tok == &state.default_tcp_token {
             return Ok(ReverseProxyAuth::Broker(None));
         }
         if !tok.starts_with("as_ph_") {
@@ -277,19 +334,21 @@ fn authenticate_reverse_proxy(
     }
 }
 
-/// Middleware enforcing loopback-only Host, browser Origin rejection (anti-CSRF/DNS-rebinding),
-/// and Bearer token authentication on the TCP Agent listener.
+/// Middleware enforcing configured gateway `Host` allowlist, browser `Origin` rejection
+/// (anti-CSRF/DNS-rebinding), and Bearer/placeholder authentication on the TCP Agent listener.
 async fn tcp_security_guard(
     State(state): State<DaemonState>,
     req: Request<Body>,
     next: Next,
 ) -> Response {
-    // 1-2. Reject browser Origin headers (CSRF) and non-loopback Host headers (DNS rebinding).
-    if let Err((status, msg)) = check_loopback_and_origin(req.headers()) {
+    // 1-2. Reject browser Origin headers (CSRF) and non-allowed Host headers (DNS rebinding).
+    if let Err((status, msg)) =
+        check_gateway_host_and_origin(req.headers(), &state.allowed_gateway_hosts)
+    {
         return err_resp(status, msg);
     }
 
-    // 3. `/healthz` is readable on loopback without a token for lightweight health probes.
+    // 3. `/healthz` is readable on allowed gateway hosts without a token for readiness probes.
     let path = req.uri().path();
     if path == "/healthz" {
         return next.run(req).await;
@@ -312,7 +371,8 @@ async fn tcp_security_guard(
         };
     }
 
-    // 5. All other routes require a valid Bearer token (local agent token or active lease).
+    // 5. All other routes require a valid Bearer token (local agent token in local mode,
+    //    or an active scoped lease token).
     let Some(token) = extract_bearer(req.headers()) else {
         return err_resp(
             StatusCode::UNAUTHORIZED,
@@ -320,7 +380,7 @@ async fn tcp_security_guard(
         );
     };
 
-    if token == state.default_tcp_token {
+    if !state.cloud_sidecar && token == state.default_tcp_token {
         return next.run(req).await;
     }
     if state.resolve_lease(Some(&token)).is_ok() {
@@ -330,9 +390,40 @@ async fn tcp_security_guard(
     err_resp(StatusCode::UNAUTHORIZED, "invalid or expired bearer token")
 }
 
+/// Middleware protecting a TCP Admin control-plane listener (used in `--cloud-sidecar` mode).
+/// Unconditionally rejects browser `Origin` headers and requires a constant-time Bearer match.
+async fn admin_tcp_auth_guard(
+    State(expected_token): State<SecretString>,
+    req: Request<Body>,
+    next: Next,
+) -> Response {
+    if req.headers().contains_key(http::header::ORIGIN) {
+        return err_resp(
+            StatusCode::FORBIDDEN,
+            "cross-origin browser requests are blocked on admin plane",
+        );
+    }
+    let Some(presented) = extract_bearer(req.headers()) else {
+        return err_resp(StatusCode::UNAUTHORIZED, "missing admin Bearer token");
+    };
+    if !constant_time_token_eq(&presented, expected_token.expose_secret()) {
+        return err_resp(StatusCode::UNAUTHORIZED, "invalid admin Bearer token");
+    }
+    next.run(req).await
+}
+
 // ---------- Agent Plane Handlers ----------
 
-async fn healthz(State(state): State<DaemonState>) -> Json<crate::state::HealthResponse> {
+async fn healthz(State(state): State<DaemonState>) -> Response {
+    let h = state.health();
+    if state.cloud_sidecar && h.panic_locked {
+        (StatusCode::SERVICE_UNAVAILABLE, Json(h)).into_response()
+    } else {
+        (StatusCode::OK, Json(h)).into_response()
+    }
+}
+
+async fn admin_healthz(State(state): State<DaemonState>) -> Json<crate::state::HealthResponse> {
     Json(state.health())
 }
 
@@ -863,15 +954,8 @@ async fn admin_rotate_secret(
     let mut healthcheck_ran = false;
     if !req.skip_check && meta.healthcheck.is_some() {
         healthcheck_ran = true;
-        // Stage in a temporary in-memory store for pre-commit verification.
-        let tmp_dir = match tempfile::tempdir() {
-            Ok(d) => d,
-            Err(e) => return err_resp(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
-        };
-        let staged = match secrets_store::SecretStore::load(tmp_dir.path().join(".secrets")) {
-            Ok(s) => s,
-            Err(e) => return err_resp(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
-        };
+        // Stage in a strictly in-memory store for pre-commit verification (zero disk writes).
+        let staged = secrets_store::SecretStore::in_memory();
         if let Err(e) = staged.set(&id, SecretString::from(req.new_value.clone())) {
             return err_resp(StatusCode::BAD_REQUEST, e.to_string());
         }
@@ -1431,6 +1515,144 @@ async fn admin_shutdown(State(state): State<DaemonState>) -> Json<serde_json::Va
     Json(serde_json::json!({ "shutting_down": true }))
 }
 
+// ---------- Cloud Session & Live Debug Admin Handlers ----------
+
+fn session_err_resp(err: SessionError) -> Response {
+    let status = match &err {
+        SessionError::PanicLocked(_) => StatusCode::FORBIDDEN,
+        SessionError::BadRequest(_) => StatusCode::BAD_REQUEST,
+        SessionError::Conflict(_) => StatusCode::CONFLICT,
+        SessionError::NotFound(_) => StatusCode::NOT_FOUND,
+        SessionError::Expired(_) => StatusCode::GONE,
+        SessionError::Internal(_) => StatusCode::INTERNAL_SERVER_ERROR,
+    };
+    err_resp(status, err.to_string())
+}
+
+async fn admin_list_sessions(State(state): State<DaemonState>) -> Response {
+    let _ = state.reap_expired_sessions();
+    Json(state.list_cloud_sessions()).into_response()
+}
+
+async fn admin_seed_session(
+    State(state): State<DaemonState>,
+    Json(req): Json<SeedSessionRequest>,
+) -> Response {
+    match state.seed_session(req) {
+        Ok(resp) => (StatusCode::CREATED, Json(resp)).into_response(),
+        Err(err) => session_err_resp(err),
+    }
+}
+
+async fn admin_rotate_session_secret(
+    State(state): State<DaemonState>,
+    AxumPath((session_id, key)): AxumPath<(String, String)>,
+    Json(req): Json<RotateSessionSecretRequest>,
+) -> Response {
+    match state.rotate_session_secret(&session_id, &key, req) {
+        Ok(resp) => Json(resp).into_response(),
+        Err(err) => session_err_resp(err),
+    }
+}
+
+async fn admin_wipe_session(
+    State(state): State<DaemonState>,
+    AxumPath(session_id): AxumPath<String>,
+) -> Response {
+    Json(state.wipe_session(&session_id)).into_response()
+}
+
+async fn admin_get_debug(State(state): State<DaemonState>) -> Response {
+    Json(state.debug_response()).into_response()
+}
+
+async fn admin_toggle_debug(
+    State(state): State<DaemonState>,
+    Json(req): Json<DebugToggleRequest>,
+) -> Response {
+    let enabled = state.set_debug_enabled(req.enabled);
+    Json(DebugToggleResponse { enabled }).into_response()
+}
+
+#[derive(Debug, Deserialize)]
+struct AuditStreamQuery {
+    #[serde(default)]
+    backfill: Option<usize>,
+}
+
+async fn admin_audit_stream(
+    State(state): State<DaemonState>,
+    Query(q): Query<AuditStreamQuery>,
+) -> Response {
+    let rx = state.audit_tx.subscribe();
+    let backfill_entries: Vec<AuditEntry> = match q.backfill.filter(|n| *n > 0) {
+        Some(limit) => state
+            .audit
+            .query(&AuditFilter {
+                limit: limit.min(500),
+                ..Default::default()
+            })
+            .unwrap_or_default(),
+        None => Vec::new(),
+    };
+    let last_backfill_seq = backfill_entries.last().map(|e| e.seq).unwrap_or(0);
+    let shutdown = state.shutdown.clone();
+
+    let stream = futures::stream::unfold(
+        (
+            backfill_entries.into_iter(),
+            rx,
+            shutdown,
+            last_backfill_seq,
+        ),
+        |(mut backfill, mut rx, shutdown, last_seq)| async move {
+            if let Some(entry) = backfill.next() {
+                let json = serde_json::to_string(&entry).unwrap_or_else(|_| "{}".into());
+                let frame = format!("event: audit\ndata: {json}\n\n");
+                return Some((
+                    Ok::<Bytes, std::io::Error>(Bytes::from(frame)),
+                    (backfill, rx, shutdown, last_seq),
+                ));
+            }
+            loop {
+                tokio::select! {
+                    _ = shutdown.cancelled() => return None,
+                    res = rx.recv() => match res {
+                        Ok(entry) => {
+                            if entry.seq <= last_seq {
+                                continue;
+                            }
+                            let json = serde_json::to_string(&entry).unwrap_or_else(|_| "{}".into());
+                            let frame = format!("event: audit\ndata: {json}\n\n");
+                            return Some((
+                                Ok(Bytes::from(frame)),
+                                (backfill, rx, shutdown, entry.seq),
+                            ));
+                        }
+                        Err(RecvError::Lagged(skipped)) => {
+                            let frame = format!(
+                                "event: lagged\ndata: {{\"skipped\":{skipped}}}\n\n"
+                            );
+                            return Some((
+                                Ok(Bytes::from(frame)),
+                                (backfill, rx, shutdown, last_seq),
+                            ));
+                        }
+                        Err(RecvError::Closed) => return None,
+                    }
+                }
+            }
+        },
+    );
+
+    Response::builder()
+        .status(StatusCode::OK)
+        .header(http::header::CONTENT_TYPE, "text/event-stream")
+        .header(http::header::CACHE_CONTROL, "no-cache")
+        .body(Body::from_stream(stream))
+        .unwrap_or_else(|_| err_resp(StatusCode::INTERNAL_SERVER_ERROR, "stream build error"))
+}
+
 // ---------- Routers & Auto HTTP/2 + HTTP/1.1 Listeners ----------
 
 pub fn build_agent_router(state: DaemonState, with_tcp_guard: bool) -> Router {
@@ -1464,7 +1686,7 @@ pub fn build_agent_router(state: DaemonState, with_tcp_guard: bool) -> Router {
 
 pub fn build_admin_router(state: DaemonState) -> Router {
     Router::new()
-        .route("/healthz", get(healthz))
+        .route("/healthz", get(admin_healthz))
         .route("/admin/v1/import", post(admin_import))
         .route("/admin/v1/secrets", post(admin_upsert_secret))
         .route("/admin/v1/secrets/{id}", delete(admin_delete_secret))
@@ -1482,6 +1704,21 @@ pub fn build_admin_router(state: DaemonState) -> Router {
             get(admin_list_leases).post(admin_create_lease),
         )
         .route("/admin/v1/leases/{id}", delete(admin_revoke_lease))
+        .route(
+            "/admin/v1/sessions",
+            get(admin_list_sessions).post(admin_seed_session),
+        )
+        .route(
+            "/admin/v1/sessions/{session_id}",
+            delete(admin_wipe_session),
+        )
+        .route(
+            "/admin/v1/sessions/{session_id}/secrets/{key}",
+            put(admin_rotate_session_secret),
+        )
+        .route("/admin/v1/debug", get(admin_get_debug))
+        .route("/admin/v1/debug/toggle", post(admin_toggle_debug))
+        .route("/admin/v1/audit/stream", get(admin_audit_stream))
         .route("/admin/v1/panic", post(admin_panic))
         .route("/admin/v1/unpanic", post(admin_unpanic))
         .route("/admin/v1/reveal/{id}", post(admin_reveal))
@@ -1490,6 +1727,16 @@ pub fn build_admin_router(state: DaemonState) -> Router {
         .route("/admin/v1/reload", post(admin_reload))
         .route("/admin/v1/shutdown", post(admin_shutdown))
         .with_state(state)
+}
+
+pub fn build_admin_router_with_bearer_auth(
+    state: DaemonState,
+    bearer_token: SecretString,
+) -> Router {
+    build_admin_router(state).layer(middleware::from_fn_with_state(
+        bearer_token,
+        admin_tcp_auth_guard,
+    ))
 }
 
 async fn serve_router_tcp_h2_auto(
@@ -1587,18 +1834,24 @@ impl RunningDaemon {
     }
 }
 
-/// Starts all 4 daemon listeners (Agent UDS, Agent Loopback TCP with HTTP/2+1.1 + `/mcp`,
+/// Starts all 4 daemon listeners (Agent UDS, Agent TCP with HTTP/2+1.1 + `/mcp`,
 /// Admin UDS, and Selective CONNECT MITM Proxy) plus live file watchers on `~/.secrets` & `registry.toml`.
 pub async fn start_daemon(state: DaemonState) -> anyhow::Result<RunningDaemon> {
     state.paths.ensure_dirs()?;
 
+    let bind_ip: IpAddr = DaemonConfig::load(&state.paths.config_file)
+        .ok()
+        .and_then(|c| c.bind_addr)
+        .and_then(|s| s.parse::<IpAddr>().ok())
+        .unwrap_or(IpAddr::V4(Ipv4Addr::LOCALHOST));
+
     let agent_uds = bind_secure_uds(&state.paths.agent_sock)?;
     let admin_uds = bind_secure_uds(&state.paths.admin_sock)?;
 
-    let tcp_listener = TcpListener::bind(("127.0.0.1", state.paths.http_port)).await?;
+    let tcp_listener = TcpListener::bind((bind_ip, state.paths.http_port)).await?;
     let http_addr = tcp_listener.local_addr()?;
 
-    let mitm_listener = TcpListener::bind(("127.0.0.1", state.paths.mitm_port)).await?;
+    let mitm_listener = TcpListener::bind((bind_ip, state.paths.mitm_port)).await?;
     let mitm_addr = mitm_listener.local_addr()?;
 
     *state.http_addr.write().expect("http_addr lock") = http_addr.to_string();
@@ -1665,6 +1918,139 @@ pub async fn start_daemon(state: DaemonState) -> anyhow::Result<RunningDaemon> {
         handles: vec![h_agent_uds, h_agent_tcp, h_admin_uds, h_mitm],
         _store_watcher: store_watcher,
         _reg_watcher: reg_watcher,
+    })
+}
+
+/// Running handle for strictly in-memory `--cloud-sidecar` mode (no `~/.secrets` or watchers).
+pub struct RunningSidecar {
+    pub state: DaemonState,
+    pub http_addr: SocketAddr,
+    pub mitm_addr: SocketAddr,
+    pub admin_addr: Option<SocketAddr>,
+    pub admin_sock: Option<PathBuf>,
+    handles: Vec<JoinHandle<()>>,
+}
+
+impl RunningSidecar {
+    pub fn shutdown(&self) {
+        self.state.shutdown.cancel();
+    }
+
+    pub async fn wait(self) {
+        for h in self.handles {
+            let _ = h.await;
+        }
+        if let Some(ref sock) = self.admin_sock {
+            let _ = std::fs::remove_file(sock);
+        }
+    }
+}
+
+/// Starts `asec` in strictly in-memory `--cloud-sidecar` mode for out-of-VM cloud credential
+/// brokering. Binds the Agent HTTP/2+1.1 listener, Selective CONNECT MITM listener, and an
+/// authenticated Admin control-plane listener (TCP or `0600` UDS) with zero disk state.
+pub async fn start_cloud_sidecar(
+    state: DaemonState,
+    cfg: &SidecarConfig,
+) -> anyhow::Result<RunningSidecar> {
+    cfg.validate().map_err(|e| anyhow::anyhow!(e))?;
+
+    let tcp_listener = TcpListener::bind((cfg.bind_addr, cfg.http_port)).await?;
+    let http_addr = tcp_listener.local_addr()?;
+
+    let mitm_listener = TcpListener::bind((cfg.bind_addr, cfg.mitm_port)).await?;
+    let mitm_addr = mitm_listener.local_addr()?;
+
+    *state.http_addr.write().expect("http_addr lock") = http_addr.to_string();
+    *state.mitm_addr.write().expect("mitm_addr lock") = mitm_addr.to_string();
+
+    let shutdown = state.shutdown.clone();
+    let agent_tcp_router = build_agent_router(state.clone(), true);
+
+    let mitm_ctx = MitmProxyContext {
+        store: state.store.clone(),
+        placeholders: state.placeholders.clone(),
+        ca: state.ca.clone(),
+        audit: state.audit.clone(),
+        panic_locked: state.panic_locked.clone(),
+        upstream_extra_ca_pem: state.upstream_extra_ca_pem.clone(),
+    };
+
+    let mut handles = Vec::with_capacity(4);
+    handles.push(tokio::spawn(serve_router_tcp_h2_auto(
+        tcp_listener,
+        agent_tcp_router,
+        shutdown.clone(),
+    )));
+    handles.push(tokio::spawn(async move {
+        let _ = serve_mitm_proxy(mitm_listener, mitm_ctx, shutdown.clone()).await;
+    }));
+
+    let (admin_addr, admin_sock) = match &cfg.admin_listener {
+        AdminListenerConfig::Tcp {
+            bind_addr,
+            bearer_token,
+        } => {
+            let listener = TcpListener::bind(bind_addr).await?;
+            let bound = listener.local_addr()?;
+            let router = build_admin_router_with_bearer_auth(state.clone(), bearer_token.clone());
+            handles.push(tokio::spawn(serve_router_tcp_h2_auto(
+                listener,
+                router,
+                state.shutdown.clone(),
+            )));
+            (Some(bound), None)
+        }
+        AdminListenerConfig::Uds(path) => {
+            if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+                std::fs::create_dir_all(parent)?;
+            }
+            let listener = bind_secure_uds(path)?;
+            let router = build_admin_router(state.clone());
+            handles.push(tokio::spawn(serve_router_uds_h2_auto(
+                listener,
+                router,
+                state.shutdown.clone(),
+            )));
+            (None, Some(path.clone()))
+        }
+    };
+
+    // Background expired-session reaper so abandoned sessions are zeroized promptly from RAM.
+    if cfg.session_reap_interval_secs > 0 {
+        let reaper_state = state.clone();
+        let reaper_shutdown = state.shutdown.clone();
+        let interval = std::time::Duration::from_secs(cfg.session_reap_interval_secs);
+        handles.push(tokio::spawn(async move {
+            let mut ticker = tokio::time::interval(interval);
+            ticker.tick().await;
+            loop {
+                tokio::select! {
+                    _ = reaper_shutdown.cancelled() => break,
+                    _ = ticker.tick() => {
+                        let _ = reaper_state.reap_expired_sessions();
+                    }
+                }
+            }
+        }));
+    }
+
+    tracing::info!(
+        http_addr = %http_addr,
+        mitm_addr = %mitm_addr,
+        admin_addr = ?admin_addr,
+        admin_sock = ?admin_sock,
+        allowed_gateway_hosts = ?state.allowed_gateway_hosts,
+        "agent-secrets cloud sidecar listening (in-memory only)"
+    );
+
+    Ok(RunningSidecar {
+        state,
+        http_addr,
+        mitm_addr,
+        admin_addr,
+        admin_sock,
+        handles,
     })
 }
 

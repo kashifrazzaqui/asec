@@ -44,3 +44,5 @@ hyper-util.workspace = true
 http-body-util.workspace = true
 bytes.workspace = true
 tokio-rustls.workspace = true
+futures.workspace = true
+chrono.workspace = true
