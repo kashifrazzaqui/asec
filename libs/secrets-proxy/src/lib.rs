@@ -1,4 +1,5 @@
 pub mod broker;
+pub mod embedded;
 pub mod exec;
 pub mod mitm;
 pub mod render;

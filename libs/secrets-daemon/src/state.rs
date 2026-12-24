@@ -8,7 +8,7 @@ use std::sync::{Arc, RwLock};
 
 use async_trait::async_trait;
 use chrono::{DateTime, Duration, Utc};
-use rand::RngCore;
+use rand::Rng;
 use schemars::JsonSchema;
 use secrecy::SecretString;
 use secrets_audit::{AuditDecision, AuditEntry, AuditFilter, AuditLog, NewAuditEvent};
