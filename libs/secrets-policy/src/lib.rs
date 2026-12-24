@@ -259,13 +259,16 @@ pub fn evaluate_check(
 }
 
 pub fn strip_port(host: &str) -> &str {
-    // Handle IPv6 bracketed `[::1]:8080` or `host:443`.
+    // Handle IPv6 bracketed `[::1]:8080`, unbracketed IPv6 `::1` / `fdaa:0:1::3`, or `host:443`.
     if let Some(rest) = host.strip_prefix('[')
         && let Some((ip, _)) = rest.split_once(']')
     {
         return ip;
     }
-    host.split_once(':').map(|(h, _)| h).unwrap_or(host)
+    if host.matches(':').count() == 1 {
+        return host.split_once(':').map(|(h, _)| h).unwrap_or(host);
+    }
+    host
 }
 
 pub fn host_matches_allowlist(host: &str, allowlist: &[String]) -> bool {
@@ -352,6 +355,19 @@ mod tests {
         assert!(host_matches_allowlist("a.b.sentry.io", &list));
         assert!(!host_matches_allowlist("sentry.io", &list));
         assert!(!host_matches_allowlist("evilsentry.io", &list));
+    }
+
+    #[test]
+    fn should_preserve_unbracketed_and_bracketed_ipv6_in_strip_port() {
+        assert_eq!(strip_port("api.openai.com:443"), "api.openai.com");
+        assert_eq!(strip_port("[::1]:8765"), "::1");
+        assert_eq!(strip_port("[fdaa:0:1::3]:8765"), "fdaa:0:1::3");
+        assert_eq!(strip_port("::1"), "::1");
+        assert_eq!(strip_port("fdaa:0:1::3"), "fdaa:0:1::3");
+        assert!(host_matches_allowlist(
+            "[fdaa:0:1::3]:8765",
+            &["fdaa:0:1::3".into()]
+        ));
     }
 
     #[test]

@@ -490,8 +490,16 @@ pub struct RegistryData {
 }
 
 #[derive(Debug, Clone)]
+enum RegistryBackend {
+    File(PathBuf),
+    Memory,
+}
+
+const IN_MEMORY_REGISTRY_PATH: &str = ":memory:";
+
+#[derive(Debug, Clone)]
 pub struct Registry {
-    path: PathBuf,
+    backend: RegistryBackend,
     pub data: RegistryData,
 }
 
@@ -500,7 +508,7 @@ impl Registry {
         let path = path.into();
         if !path.exists() {
             return Ok(Self {
-                path,
+                backend: RegistryBackend::File(path),
                 data: RegistryData::default(),
             });
         }
@@ -524,16 +532,36 @@ impl Registry {
                 v.name = k.clone();
             }
         }
-        Ok(Self { path, data })
+        Ok(Self {
+            backend: RegistryBackend::File(path),
+            data,
+        })
+    }
+
+    /// Creates a strictly RAM-only registry whose `save()` is a zero-I/O no-op.
+    pub fn in_memory() -> Self {
+        Self {
+            backend: RegistryBackend::Memory,
+            data: RegistryData::default(),
+        }
+    }
+
+    pub fn is_in_memory(&self) -> bool {
+        matches!(self.backend, RegistryBackend::Memory)
     }
 
     pub fn path(&self) -> &Path {
-        &self.path
+        match &self.backend {
+            RegistryBackend::File(path) => path.as_path(),
+            RegistryBackend::Memory => Path::new(IN_MEMORY_REGISTRY_PATH),
+        }
     }
 
     pub fn save(&self) -> Result<(), RegistryError> {
-        let parent = self
-            .path
+        let RegistryBackend::File(ref path) = self.backend else {
+            return Ok(());
+        };
+        let parent = path
             .parent()
             .filter(|p| !p.as_os_str().is_empty())
             .unwrap_or_else(|| Path::new("."));
@@ -544,8 +572,7 @@ impl Registry {
             })?;
         }
         let body = toml::to_string_pretty(&self.data)?;
-        let file_name = self
-            .path
+        let file_name = path
             .file_name()
             .and_then(|n| n.to_str())
             .unwrap_or("registry.toml");
@@ -561,8 +588,8 @@ impl Registry {
             source,
         })?;
         drop(file);
-        fs::rename(&tmp, &self.path).map_err(|source| RegistryError::Io {
-            path: self.path.clone(),
+        fs::rename(&tmp, path).map_err(|source| RegistryError::Io {
+            path: path.clone(),
             source,
         })?;
         Ok(())
@@ -1015,5 +1042,27 @@ mod tests {
         let found = loaded.find_lease_by_token(&raw_token).unwrap();
         assert!(found.is_valid());
         assert_eq!(found.caller, "claude-code");
+    }
+
+    #[test]
+    fn should_operate_without_disk_io_when_registry_is_in_memory() {
+        let mut reg = Registry::in_memory();
+        assert!(reg.is_in_memory());
+        assert_eq!(reg.path(), Path::new(":memory:"));
+
+        let added = reg.sync_keys(&["ANTHROPIC_API_KEY".into()]);
+        assert_eq!(added.len(), 1);
+        reg.save().unwrap();
+        assert!(!Path::new(":memory:").exists());
+
+        let (lease, raw_token) = LeaseRecord::mint(
+            "cloud-session",
+            None,
+            vec!["ANTHROPIC_API_KEY".into()],
+            vec![],
+            Duration::hours(1),
+        );
+        reg.data.leases.insert(lease.id.clone(), lease);
+        assert!(reg.find_lease_by_token(&raw_token).is_some());
     }
 }

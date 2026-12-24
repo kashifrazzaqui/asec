@@ -15,6 +15,10 @@ pub enum StoreError {
     InvalidKeyName(String),
     #[error("secret value must not contain NUL bytes")]
     InvalidValue,
+    #[error("duplicate secret key '{0}' in batch")]
+    DuplicateKey(String),
+    #[error("operation '{0}' is not supported on an in-memory secret store")]
+    UnsupportedInMemory(&'static str),
     #[error("I/O error accessing secrets file {path}: {source}")]
     Io {
         path: PathBuf,
@@ -31,15 +35,24 @@ enum FileLine {
     Entry { key: String, exported: bool },
 }
 
+#[derive(Clone)]
 struct StoreInner {
     lines: Vec<FileLine>,
     values: BTreeMap<String, SecretString>,
 }
 
-/// Thread-safe, zeroized store backed by a POSIX `~/.secrets` file.
+#[derive(Debug, Clone)]
+enum StoreBackend {
+    File(PathBuf),
+    Memory,
+}
+
+const IN_MEMORY_PATH_STR: &str = ":memory:";
+
+/// Thread-safe, zeroized store backed either by a POSIX `~/.secrets` file or strictly RAM.
 #[derive(Clone)]
 pub struct SecretStore {
-    path: PathBuf,
+    backend: StoreBackend,
     inner: Arc<RwLock<StoreInner>>,
 }
 
@@ -66,23 +79,52 @@ impl SecretStore {
         let path = path.into();
         let inner = parse_file(&path)?;
         Ok(Self {
-            path,
+            backend: StoreBackend::File(path),
             inner: Arc::new(RwLock::new(inner)),
         })
     }
 
+    /// Creates a strictly RAM-only secret store with zero disk I/O.
+    /// Dropped or removed values are zeroized via `secrecy::SecretString`.
+    pub fn in_memory() -> Self {
+        Self {
+            backend: StoreBackend::Memory,
+            inner: Arc::new(RwLock::new(StoreInner {
+                lines: Vec::new(),
+                values: BTreeMap::new(),
+            })),
+        }
+    }
+
+    pub fn is_in_memory(&self) -> bool {
+        matches!(self.backend, StoreBackend::Memory)
+    }
+
+    pub fn file_path(&self) -> Option<&Path> {
+        match &self.backend {
+            StoreBackend::File(path) => Some(path.as_path()),
+            StoreBackend::Memory => None,
+        }
+    }
+
     pub fn path(&self) -> &Path {
-        &self.path
+        match &self.backend {
+            StoreBackend::File(path) => path.as_path(),
+            StoreBackend::Memory => Path::new(IN_MEMORY_PATH_STR),
+        }
     }
 
     pub fn reload(&self) -> Result<(), StoreError> {
+        let StoreBackend::File(ref path) = self.backend else {
+            return Ok(());
+        };
         // Hold the write lock across disk read so a delayed file-watcher reload can never
         // read an older file snapshot and overwrite a newer `set()` / `remove()` in memory.
         let mut guard = self
             .inner
             .write()
             .expect("secrets-store write lock poisoned");
-        let parsed = parse_file(&self.path)?;
+        let parsed = parse_file(path)?;
         *guard = parsed;
         Ok(())
     }
@@ -133,7 +175,8 @@ impl SecretStore {
             .collect()
     }
 
-    /// Sets or updates a key and writes `~/.secrets` atomically with `0600` permissions.
+    /// Sets or updates a key. When file-backed, writes `~/.secrets` atomically with `0600` permissions
+    /// and rolls back the in-memory state if the disk write fails.
     pub fn set(&self, key: &str, value: SecretString) -> Result<(), StoreError> {
         validate_key_name(key)?;
         if value.expose_secret().contains('\0') {
@@ -144,6 +187,10 @@ impl SecretStore {
             .inner
             .write()
             .expect("secrets-store write lock poisoned");
+        let prev = match &self.backend {
+            StoreBackend::File(_) => Some(guard.clone()),
+            StoreBackend::Memory => None,
+        };
         let existed = guard.values.contains_key(key);
         guard.values.insert(key.to_string(), value);
         if !existed {
@@ -152,36 +199,175 @@ impl SecretStore {
                 exported: true,
             });
         }
-        write_atomic(&self.path, &guard)?;
+        if let StoreBackend::File(ref path) = self.backend
+            && let Err(err) = write_atomic(path, &guard)
+        {
+            if let Some(snapshot) = prev {
+                *guard = snapshot;
+            }
+            return Err(err);
+        }
         Ok(())
     }
 
-    /// Removes a key and writes `~/.secrets` atomically with `0600` permissions.
+    /// Atomically sets a batch of `(key, value)` pairs. Validates every key, value, and uniqueness
+    /// before mutating anything; on failure, the store remains completely unchanged.
+    pub fn set_batch(&self, items: &[(String, SecretString)]) -> Result<(), StoreError> {
+        let mut seen = std::collections::HashSet::with_capacity(items.len());
+        for (key, value) in items {
+            validate_key_name(key)?;
+            if value.expose_secret().contains('\0') {
+                return Err(StoreError::InvalidValue);
+            }
+            if !seen.insert(key.as_str()) {
+                return Err(StoreError::DuplicateKey(key.clone()));
+            }
+        }
+        if items.is_empty() {
+            return Ok(());
+        }
+
+        let mut guard = self
+            .inner
+            .write()
+            .expect("secrets-store write lock poisoned");
+        let prev = match &self.backend {
+            StoreBackend::File(_) => Some(guard.clone()),
+            StoreBackend::Memory => None,
+        };
+        for (key, value) in items {
+            let existed = guard.values.contains_key(key);
+            guard.values.insert(key.clone(), value.clone());
+            if !existed {
+                guard.lines.push(FileLine::Entry {
+                    key: key.clone(),
+                    exported: true,
+                });
+            }
+        }
+        if let StoreBackend::File(ref path) = self.backend
+            && let Err(err) = write_atomic(path, &guard)
+        {
+            if let Some(snapshot) = prev {
+                *guard = snapshot;
+            }
+            return Err(err);
+        }
+        Ok(())
+    }
+
+    /// Removes a key. When file-backed, writes `~/.secrets` atomically with `0600` permissions.
     pub fn remove(&self, key: &str) -> Result<bool, StoreError> {
         validate_key_name(key)?;
         let mut guard = self
             .inner
             .write()
             .expect("secrets-store write lock poisoned");
-        if guard.values.remove(key).is_none() {
+        if !guard.values.contains_key(key) {
             return Ok(false);
         }
+        let prev = match &self.backend {
+            StoreBackend::File(_) => Some(guard.clone()),
+            StoreBackend::Memory => None,
+        };
+        guard.values.remove(key);
         guard
             .lines
             .retain(|line| !matches!(line, FileLine::Entry { key: k, .. } if k == key));
-        write_atomic(&self.path, &guard)?;
+        if let StoreBackend::File(ref path) = self.backend
+            && let Err(err) = write_atomic(path, &guard)
+        {
+            if let Some(snapshot) = prev {
+                *guard = snapshot;
+            }
+            return Err(err);
+        }
         Ok(true)
     }
 
+    /// Removes multiple keys atomically, dropping and zeroizing each removed `SecretString`.
+    /// Validates every key name up front. Returns the count of keys actually removed.
+    pub fn remove_many(&self, keys: &[String]) -> Result<usize, StoreError> {
+        for key in keys {
+            validate_key_name(key)?;
+        }
+        if keys.is_empty() {
+            return Ok(0);
+        }
+        let mut guard = self
+            .inner
+            .write()
+            .expect("secrets-store write lock poisoned");
+        let prev = match &self.backend {
+            StoreBackend::File(_) => Some(guard.clone()),
+            StoreBackend::Memory => None,
+        };
+        let mut removed = 0usize;
+        for key in keys {
+            if guard.values.remove(key).is_some() {
+                removed += 1;
+            }
+        }
+        if removed == 0 {
+            return Ok(0);
+        }
+        guard
+            .lines
+            .retain(|line| !matches!(line, FileLine::Entry { key: k, .. } if keys.contains(k)));
+        if let StoreBackend::File(ref path) = self.backend
+            && let Err(err) = write_atomic(path, &guard)
+        {
+            if let Some(snapshot) = prev {
+                *guard = snapshot;
+            }
+            return Err(err);
+        }
+        Ok(removed)
+    }
+
+    /// Removes all keys from the store, dropping and zeroizing all `SecretString` values.
+    /// Returns the number of cleared secrets.
+    pub fn clear(&self) -> Result<usize, StoreError> {
+        let mut guard = self
+            .inner
+            .write()
+            .expect("secrets-store write lock poisoned");
+        let count = guard.values.len();
+        if count == 0 {
+            return Ok(0);
+        }
+        let prev = match &self.backend {
+            StoreBackend::File(_) => Some(guard.clone()),
+            StoreBackend::Memory => None,
+        };
+        guard.values.clear();
+        guard
+            .lines
+            .retain(|line| !matches!(line, FileLine::Entry { .. }));
+        if let StoreBackend::File(ref path) = self.backend
+            && let Err(err) = write_atomic(path, &guard)
+        {
+            if let Some(snapshot) = prev {
+                *guard = snapshot;
+            }
+            return Err(err);
+        }
+        Ok(count)
+    }
+
     /// Checks whether the backing file has `0600` permissions (no group/other access).
+    /// Always returns `Ok(true)` for strictly in-memory stores.
     #[cfg(unix)]
     pub fn file_permissions_ok(&self) -> Result<bool, StoreError> {
         use std::os::unix::fs::PermissionsExt;
-        if !self.path.exists() {
+        let StoreBackend::File(ref path) = self.backend else {
+            return Ok(true);
+        };
+        if !path.exists() {
             return Ok(true);
         }
-        let meta = fs::metadata(&self.path).map_err(|source| StoreError::Io {
-            path: self.path.clone(),
+        let meta = fs::metadata(path).map_err(|source| StoreError::Io {
+            path: path.clone(),
             source,
         })?;
         let mode = meta.permissions().mode() & 0o777;
@@ -194,19 +380,20 @@ impl SecretStore {
     }
 
     /// Watches the parent directory of `~/.secrets` so both in-place edits and atomic renames
-    /// trigger an immediate live reload.
+    /// trigger an immediate live reload. Returns `UnsupportedInMemory` for in-memory stores.
     pub fn watch<F>(&self, on_reload: F) -> Result<WatcherHandle, StoreError>
     where
         F: Fn() + Send + Sync + 'static,
     {
+        let StoreBackend::File(ref path) = self.backend else {
+            return Err(StoreError::UnsupportedInMemory("watch"));
+        };
         let store = self.clone();
-        let target_name = self
-            .path
+        let target_name = path
             .file_name()
             .map(|n| n.to_os_string())
             .unwrap_or_default();
-        let parent = self
-            .path
+        let parent = path
             .parent()
             .filter(|p| !p.as_os_str().is_empty())
             .unwrap_or_else(|| Path::new("."))
@@ -528,5 +715,76 @@ mod tests {
         stop.store(true, std::sync::atomic::Ordering::Relaxed);
         reloader.join().unwrap();
         assert_eq!(store.get("KEY").unwrap().expose_secret(), "v50");
+    }
+
+    #[test]
+    fn should_operate_strictly_in_ram_when_constructed_in_memory() {
+        let store = SecretStore::in_memory();
+        assert!(store.is_in_memory());
+        assert!(store.file_path().is_none());
+        assert_eq!(store.path(), Path::new(":memory:"));
+        assert!(store.file_permissions_ok().unwrap());
+        assert!(matches!(
+            store.watch(|| {}),
+            Err(StoreError::UnsupportedInMemory("watch"))
+        ));
+
+        store
+            .set_batch(&[
+                ("OPENAI_API_KEY".into(), SecretString::from("sk-one")),
+                ("ANTHROPIC_API_KEY".into(), SecretString::from("sk-two")),
+            ])
+            .unwrap();
+        assert_eq!(store.len(), 2);
+        // reload() is a safe no-op that preserves RAM values.
+        store.reload().unwrap();
+        assert_eq!(
+            store.get("OPENAI_API_KEY").unwrap().expose_secret(),
+            "sk-one"
+        );
+
+        let removed = store
+            .remove_many(&["OPENAI_API_KEY".into(), "MISSING_KEY".into()])
+            .unwrap();
+        assert_eq!(removed, 1);
+        assert!(!store.contains("OPENAI_API_KEY"));
+        assert!(store.contains("ANTHROPIC_API_KEY"));
+
+        assert_eq!(store.clear().unwrap(), 1);
+        assert!(store.is_empty());
+    }
+
+    #[test]
+    fn should_leave_store_unchanged_when_set_batch_contains_invalid_or_duplicate_key() {
+        let store = SecretStore::in_memory();
+        store
+            .set("EXISTING", SecretString::from("keep-me"))
+            .unwrap();
+
+        // Invalid key in second item must not commit first item.
+        let err = store.set_batch(&[
+            ("VALID_NEW".into(), SecretString::from("val-1")),
+            ("BAD-KEY".into(), SecretString::from("val-2")),
+        ]);
+        assert!(matches!(err, Err(StoreError::InvalidKeyName(_))));
+        assert!(!store.contains("VALID_NEW"));
+        assert_eq!(store.len(), 1);
+
+        // NUL byte in value must not commit earlier item.
+        let err = store.set_batch(&[
+            ("VALID_NEW".into(), SecretString::from("val-1")),
+            ("OTHER_KEY".into(), SecretString::from("bad\0val")),
+        ]);
+        assert!(matches!(err, Err(StoreError::InvalidValue)));
+        assert!(!store.contains("VALID_NEW"));
+
+        // Duplicate key in batch must be rejected cleanly.
+        let err = store.set_batch(&[
+            ("DUP_KEY".into(), SecretString::from("v1")),
+            ("DUP_KEY".into(), SecretString::from("v2")),
+        ]);
+        assert!(matches!(err, Err(StoreError::DuplicateKey(_))));
+        assert!(!store.contains("DUP_KEY"));
+        assert_eq!(store.get("EXISTING").unwrap().expose_secret(), "keep-me");
     }
 }

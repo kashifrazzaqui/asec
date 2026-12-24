@@ -1,7 +1,8 @@
+use std::collections::VecDeque;
 use std::fs::{self, OpenOptions};
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, RwLock};
 
 use chrono::{DateTime, Utc};
 use schemars::JsonSchema;
@@ -10,6 +11,10 @@ use sha2::{Digest, Sha256};
 use thiserror::Error;
 
 const GENESIS_HASH: &str = "0000000000000000000000000000000000000000000000000000000000000000";
+const IN_MEMORY_AUDIT_PATH: &str = ":memory:";
+
+/// Default bounded ring capacity for strictly in-memory audit logs.
+pub const DEFAULT_IN_MEMORY_CAPACITY: usize = 4096;
 
 #[derive(Debug, Error)]
 pub enum AuditError {
@@ -98,15 +103,30 @@ pub struct ChainVerification {
     pub detail: String,
 }
 
+type AuditListener = Arc<dyn Fn(&AuditEntry) + Send + Sync>;
+
+enum AuditBackend {
+    File(PathBuf),
+    Memory {
+        entries: VecDeque<AuditEntry>,
+        max_entries: usize,
+        anchor_hash: String,
+        evicted_count: u64,
+    },
+}
+
 struct AuditState {
     next_seq: u64,
     tip_hash: String,
+    backend: AuditBackend,
 }
 
 #[derive(Clone)]
 pub struct AuditLog {
-    path: PathBuf,
+    display_path: PathBuf,
+    in_memory: bool,
     state: Arc<Mutex<AuditState>>,
+    listeners: Arc<RwLock<Vec<AuditListener>>>,
 }
 
 impl AuditLog {
@@ -140,76 +160,176 @@ impl AuditLog {
         }
 
         Ok(Self {
-            path,
-            state: Arc::new(Mutex::new(AuditState { next_seq, tip_hash })),
+            display_path: path.clone(),
+            in_memory: false,
+            state: Arc::new(Mutex::new(AuditState {
+                next_seq,
+                tip_hash,
+                backend: AuditBackend::File(path),
+            })),
+            listeners: Arc::new(RwLock::new(Vec::new())),
         })
     }
 
+    /// Creates a bounded RAM-only hash-chained audit ring with zero disk I/O.
+    /// `max_entries` is clamped to at least 1 so entries are never silently dropped at zero.
+    pub fn in_memory(max_entries: usize) -> Self {
+        let cap = max_entries.max(1);
+        Self {
+            display_path: PathBuf::from(IN_MEMORY_AUDIT_PATH),
+            in_memory: true,
+            state: Arc::new(Mutex::new(AuditState {
+                next_seq: 1,
+                tip_hash: GENESIS_HASH.to_string(),
+                backend: AuditBackend::Memory {
+                    entries: VecDeque::with_capacity(cap.min(1024)),
+                    max_entries: cap,
+                    anchor_hash: GENESIS_HASH.to_string(),
+                    evicted_count: 0,
+                },
+            })),
+            listeners: Arc::new(RwLock::new(Vec::new())),
+        }
+    }
+
+    pub fn is_in_memory(&self) -> bool {
+        self.in_memory
+    }
+
     pub fn path(&self) -> &Path {
-        &self.path
+        &self.display_path
+    }
+
+    /// Registers an observer invoked after each entry is recorded (outside the state lock).
+    pub fn add_listener<F>(&self, listener: F)
+    where
+        F: Fn(&AuditEntry) + Send + Sync + 'static,
+    {
+        self.listeners
+            .write()
+            .expect("audit listeners lock poisoned")
+            .push(Arc::new(listener));
+    }
+
+    /// Returns the number of entries currently retained in RAM (or `0` for file-backed logs).
+    pub fn buffered_len(&self) -> usize {
+        let guard = self.state.lock().expect("audit log lock poisoned");
+        match &guard.backend {
+            AuditBackend::Memory { entries, .. } => entries.len(),
+            AuditBackend::File(_) => 0,
+        }
     }
 
     pub fn record(&self, event: NewAuditEvent) -> Result<AuditEntry, AuditError> {
-        let mut guard = self.state.lock().expect("audit log lock poisoned");
-        let seq = guard.next_seq;
-        let prev_hash = guard.tip_hash.clone();
-        let timestamp = Utc::now();
+        let entry = {
+            let mut guard = self.state.lock().expect("audit log lock poisoned");
+            let seq = guard.next_seq;
+            let prev_hash = guard.tip_hash.clone();
+            let timestamp = Utc::now();
 
-        let mut entry = AuditEntry {
-            seq,
-            timestamp,
-            prev_hash: prev_hash.clone(),
-            entry_hash: String::new(),
-            session_id: event.session_id,
-            caller: event.caller,
-            pid: event.pid,
-            secret_id: event.secret_id,
-            action: event.action,
-            target_host: event.target_host,
-            method: event.method,
-            path: event.path,
-            decision: event.decision,
-            reason: event.reason,
-            status_code: event.status_code,
-            scrubbed_count: event.scrubbed_count,
-            latency_ms: event.latency_ms,
+            let mut entry = AuditEntry {
+                seq,
+                timestamp,
+                prev_hash,
+                entry_hash: String::new(),
+                session_id: event.session_id,
+                caller: event.caller,
+                pid: event.pid,
+                secret_id: event.secret_id,
+                action: event.action,
+                target_host: event.target_host,
+                method: event.method,
+                path: event.path,
+                decision: event.decision,
+                reason: event.reason,
+                status_code: event.status_code,
+                scrubbed_count: event.scrubbed_count,
+                latency_ms: event.latency_ms,
+            };
+            entry.entry_hash = compute_entry_hash(&entry);
+
+            match &mut guard.backend {
+                AuditBackend::File(path) => {
+                    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty())
+                        && !parent.exists()
+                    {
+                        fs::create_dir_all(parent).map_err(|source| AuditError::Io {
+                            path: parent.to_path_buf(),
+                            source,
+                        })?;
+                    }
+
+                    let mut file = open_append_secure(path)?;
+                    let line = serde_json::to_string(&entry)?;
+                    writeln!(file, "{line}").map_err(|source| AuditError::Io {
+                        path: path.clone(),
+                        source,
+                    })?;
+                }
+                AuditBackend::Memory {
+                    entries,
+                    max_entries,
+                    anchor_hash,
+                    evicted_count,
+                } => {
+                    if entries.len() >= *max_entries
+                        && let Some(evicted) = entries.pop_front()
+                    {
+                        *anchor_hash = evicted.entry_hash;
+                        *evicted_count += 1;
+                    }
+                    entries.push_back(entry.clone());
+                }
+            }
+
+            guard.next_seq = seq + 1;
+            guard.tip_hash = entry.entry_hash.clone();
+            entry
         };
-        entry.entry_hash = compute_entry_hash(&entry);
 
-        if let Some(parent) = self.path.parent().filter(|p| !p.as_os_str().is_empty())
-            && !parent.exists()
-        {
-            fs::create_dir_all(parent).map_err(|source| AuditError::Io {
-                path: parent.to_path_buf(),
-                source,
-            })?;
+        // Notify listeners after releasing the audit state mutex to prevent lock-order cycles.
+        let listeners = self
+            .listeners
+            .read()
+            .expect("audit listeners lock poisoned")
+            .clone();
+        for listener in &listeners {
+            listener(&entry);
         }
 
-        let mut file = open_append_secure(&self.path)?;
-        let line = serde_json::to_string(&entry)?;
-        writeln!(file, "{line}").map_err(|source| AuditError::Io {
-            path: self.path.clone(),
-            source,
-        })?;
-
-        guard.next_seq = seq + 1;
-        guard.tip_hash = entry.entry_hash.clone();
         Ok(entry)
     }
 
     pub fn query(&self, filter: &AuditFilter) -> Result<Vec<AuditEntry>, AuditError> {
-        if !self.path.exists() {
+        let limit = if filter.limit == 0 { 50 } else { filter.limit };
+        if self.in_memory {
+            let guard = self.state.lock().expect("audit log lock poisoned");
+            let AuditBackend::Memory { ref entries, .. } = guard.backend else {
+                return Ok(Vec::new());
+            };
+            let mut out: Vec<AuditEntry> = entries
+                .iter()
+                .filter(|entry| entry_matches_filter(entry, filter))
+                .cloned()
+                .collect();
+            if out.len() > limit {
+                out = out.split_off(out.len() - limit);
+            }
+            return Ok(out);
+        }
+
+        if !self.display_path.exists() {
             return Ok(Vec::new());
         }
-        let file = fs::File::open(&self.path).map_err(|source| AuditError::Io {
-            path: self.path.clone(),
+        let file = fs::File::open(&self.display_path).map_err(|source| AuditError::Io {
+            path: self.display_path.clone(),
             source,
         })?;
         let reader = BufReader::new(file);
         let mut out = Vec::new();
         for (idx, line_res) in reader.lines().enumerate() {
             let line = line_res.map_err(|source| AuditError::Io {
-                path: self.path.clone(),
+                path: self.display_path.clone(),
                 source,
             })?;
             if line.trim().is_empty() {
@@ -220,22 +340,11 @@ impl AuditLog {
                     line: idx + 1,
                     source,
                 })?;
-            if let Some(ref sid) = filter.secret_id
-                && entry.secret_id.as_deref() != Some(sid.as_str())
-            {
-                continue;
-            }
-            if let Some(ref sess) = filter.session_id
-                && &entry.session_id != sess
-            {
-                continue;
-            }
-            if filter.denied_only && entry.decision != AuditDecision::Deny {
+            if !entry_matches_filter(&entry, filter) {
                 continue;
             }
             out.push(entry);
         }
-        let limit = if filter.limit == 0 { 50 } else { filter.limit };
         if out.len() > limit {
             out = out.split_off(out.len() - limit);
         }
@@ -243,7 +352,69 @@ impl AuditLog {
     }
 
     pub fn verify_chain(&self) -> Result<ChainVerification, AuditError> {
-        if !self.path.exists() {
+        if self.in_memory {
+            let guard = self.state.lock().expect("audit log lock poisoned");
+            let AuditBackend::Memory {
+                ref entries,
+                ref anchor_hash,
+                evicted_count,
+                ..
+            } = guard.backend
+            else {
+                return Ok(ChainVerification {
+                    valid: true,
+                    entries_checked: 0,
+                    first_invalid_seq: None,
+                    detail: "no audit entries recorded yet".into(),
+                });
+            };
+            if entries.is_empty() {
+                return Ok(ChainVerification {
+                    valid: true,
+                    entries_checked: 0,
+                    first_invalid_seq: None,
+                    detail: "no audit entries recorded yet".into(),
+                });
+            }
+            let mut expected_prev = anchor_hash.clone();
+            let mut checked = 0usize;
+            for entry in entries {
+                checked += 1;
+                if entry.prev_hash != expected_prev {
+                    return Ok(ChainVerification {
+                        valid: false,
+                        entries_checked: checked,
+                        first_invalid_seq: Some(entry.seq),
+                        detail: format!("broken prev_hash link at seq {}", entry.seq),
+                    });
+                }
+                let recomputed = compute_entry_hash(entry);
+                if entry.entry_hash != recomputed {
+                    return Ok(ChainVerification {
+                        valid: false,
+                        entries_checked: checked,
+                        first_invalid_seq: Some(entry.seq),
+                        detail: format!("tampered entry_hash at seq {}", entry.seq),
+                    });
+                }
+                expected_prev = entry.entry_hash.clone();
+            }
+            let detail = if evicted_count > 0 {
+                format!(
+                    "verified {checked} chained in-memory audit entries ({evicted_count} earlier evicted)"
+                )
+            } else {
+                format!("verified {checked} chained in-memory audit entries")
+            };
+            return Ok(ChainVerification {
+                valid: true,
+                entries_checked: checked,
+                first_invalid_seq: None,
+                detail,
+            });
+        }
+
+        if !self.display_path.exists() {
             return Ok(ChainVerification {
                 valid: true,
                 entries_checked: 0,
@@ -251,8 +422,8 @@ impl AuditLog {
                 detail: "no audit entries recorded yet".into(),
             });
         }
-        let file = fs::File::open(&self.path).map_err(|source| AuditError::Io {
-            path: self.path.clone(),
+        let file = fs::File::open(&self.display_path).map_err(|source| AuditError::Io {
+            path: self.display_path.clone(),
             source,
         })?;
         let reader = BufReader::new(file);
@@ -261,7 +432,7 @@ impl AuditLog {
 
         for (idx, line_res) in reader.lines().enumerate() {
             let line = line_res.map_err(|source| AuditError::Io {
-                path: self.path.clone(),
+                path: self.display_path.clone(),
                 source,
             })?;
             if line.trim().is_empty() {
@@ -300,6 +471,23 @@ impl AuditLog {
             detail: format!("verified {checked} chained audit entries"),
         })
     }
+}
+
+fn entry_matches_filter(entry: &AuditEntry, filter: &AuditFilter) -> bool {
+    if let Some(ref sid) = filter.secret_id
+        && entry.secret_id.as_deref() != Some(sid.as_str())
+    {
+        return false;
+    }
+    if let Some(ref sess) = filter.session_id
+        && &entry.session_id != sess
+    {
+        return false;
+    }
+    if filter.denied_only && entry.decision != AuditDecision::Deny {
+        return false;
+    }
+    true
 }
 
 fn compute_entry_hash(entry: &AuditEntry) -> String {
@@ -439,5 +627,67 @@ mod tests {
         let check = log.verify_chain().unwrap();
         assert!(!check.valid);
         assert_eq!(check.first_invalid_seq, Some(1));
+    }
+
+    #[test]
+    fn should_maintain_valid_hash_chain_across_in_memory_ring_eviction_and_notify_listeners() {
+        let log = AuditLog::in_memory(3);
+        assert!(log.is_in_memory());
+        assert_eq!(log.path(), Path::new(":memory:"));
+
+        let seen = Arc::new(Mutex::new(Vec::<u64>::new()));
+        let seen_cb = seen.clone();
+        log.add_listener(move |entry| {
+            seen_cb.lock().unwrap().push(entry.seq);
+        });
+
+        for i in 1..=5 {
+            log.record(NewAuditEvent {
+                session_id: format!("sess-{i}"),
+                caller: "cloud".into(),
+                pid: None,
+                secret_id: Some("OPENAI_API_KEY".into()),
+                action: "reverse_proxy".into(),
+                target_host: Some("api.openai.com".into()),
+                method: Some("POST".into()),
+                path: Some("/v1/responses".into()),
+                decision: if i % 2 == 0 {
+                    AuditDecision::Deny
+                } else {
+                    AuditDecision::Allow
+                },
+                reason: format!("event {i}"),
+                status_code: Some(200),
+                scrubbed_count: 0,
+                latency_ms: i,
+            })
+            .unwrap();
+        }
+
+        assert_eq!(log.buffered_len(), 3);
+        assert_eq!(*seen.lock().unwrap(), vec![1, 2, 3, 4, 5]);
+
+        let check = log.verify_chain().unwrap();
+        assert!(check.valid, "{}", check.detail);
+        assert_eq!(check.entries_checked, 3);
+        assert!(check.detail.contains("2 earlier evicted"));
+
+        let recent = log
+            .query(&AuditFilter {
+                limit: 10,
+                ..Default::default()
+            })
+            .unwrap();
+        let seqs: Vec<u64> = recent.iter().map(|e| e.seq).collect();
+        assert_eq!(seqs, vec![3, 4, 5]);
+
+        let denied = log
+            .query(&AuditFilter {
+                denied_only: true,
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(denied.len(), 1);
+        assert_eq!(denied[0].seq, 4);
     }
 }

@@ -19,7 +19,7 @@ use rcgen::{
     Issuer, KeyPair, KeyUsagePurpose,
 };
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, pem::PemObject};
-use secrecy::ExposeSecret;
+use secrecy::{ExposeSecret, SecretString};
 use secrets_audit::{AuditDecision, AuditLog, NewAuditEvent};
 use secrets_policy::{host_matches_allowlist, strip_port};
 use secrets_scrubber::Scrubber;
@@ -137,12 +137,68 @@ impl PlaceholderTable {
     }
 }
 
-/// Persistent local Certificate Authority used strictly for selective MITM on allowlisted hosts.
+/// Local Certificate Authority used strictly for selective MITM on allowlisted hosts.
+/// Supports both persistent on-disk CA storage and strictly in-RAM ephemeral CAs.
 pub struct LocalCa {
     ca_cert_pem: String,
-    ca_key_pem: String,
+    ca_key_pem: SecretString,
+    ca_bundle_pem: String,
     ca_bundle_path: PathBuf,
+    in_memory: bool,
     leaf_cache: RwLock<HashMap<String, Arc<rustls::ServerConfig>>>,
+}
+
+fn generate_self_signed_ca() -> Result<(String, SecretString), ProxyError> {
+    let mut params = CertificateParams::default();
+    params.is_ca = IsCa::Ca(BasicConstraints::Constrained(0));
+    params
+        .distinguished_name
+        .push(DnType::CommonName, "agent-secrets Local Proxy CA");
+    params
+        .distinguished_name
+        .push(DnType::OrganizationName, "agent-secrets");
+    params.key_usages = vec![
+        KeyUsagePurpose::KeyCertSign,
+        KeyUsagePurpose::CrlSign,
+        KeyUsagePurpose::DigitalSignature,
+    ];
+    let key_pair = KeyPair::generate()
+        .map_err(|e| ProxyError::Tls(format!("CA keypair generation failed: {e}")))?;
+    let key_pem = SecretString::from(key_pair.serialize_pem());
+    let certified = CertifiedIssuer::self_signed(params, key_pair)
+        .map_err(|e| ProxyError::Tls(format!("CA self-sign failed: {e}")))?;
+    let cert_pem = certified.pem();
+    Ok((cert_pem, key_pem))
+}
+
+fn build_combined_ca_bundle(ca_cert_pem: &str, exclude_path: Option<&Path>) -> String {
+    let mut combined = String::new();
+    let mut candidate_bundles: Vec<PathBuf> = Vec::new();
+    if let Some(env_ca) = std::env::var_os("SSL_CERT_FILE").map(PathBuf::from)
+        && exclude_path != Some(env_ca.as_path())
+    {
+        candidate_bundles.push(env_ca);
+    }
+    for sys_bundle in [
+        "/etc/ssl/cert.pem",
+        "/etc/ssl/certs/ca-certificates.crt",
+        "/etc/pki/tls/certs/ca-bundle.crt",
+        "/etc/ssl/ca-bundle.pem",
+        "/etc/ssl/certs/ca-bundle.crt",
+    ] {
+        candidate_bundles.push(PathBuf::from(sys_bundle));
+    }
+    for sys_bundle in candidate_bundles {
+        if let Ok(sys_pem) = fs::read_to_string(&sys_bundle) {
+            combined.push_str(&sys_pem);
+            if !combined.ends_with('\n') {
+                combined.push('\n');
+            }
+            break;
+        }
+    }
+    combined.push_str(ca_cert_pem);
+    combined
 }
 
 impl LocalCa {
@@ -155,74 +211,55 @@ impl LocalCa {
         let (ca_cert_pem, ca_key_pem) = if cert_path.exists() && key_path.exists() {
             (
                 fs::read_to_string(&cert_path)?,
-                fs::read_to_string(&key_path)?,
+                SecretString::from(fs::read_to_string(&key_path)?),
             )
         } else {
-            let mut params = CertificateParams::default();
-            params.is_ca = IsCa::Ca(BasicConstraints::Constrained(0));
-            params
-                .distinguished_name
-                .push(DnType::CommonName, "agent-secrets Local Proxy CA");
-            params
-                .distinguished_name
-                .push(DnType::OrganizationName, "agent-secrets");
-            params.key_usages = vec![
-                KeyUsagePurpose::KeyCertSign,
-                KeyUsagePurpose::CrlSign,
-                KeyUsagePurpose::DigitalSignature,
-            ];
-            let key_pair = KeyPair::generate()
-                .map_err(|e| ProxyError::Tls(format!("CA keypair generation failed: {e}")))?;
-            let key_pem = key_pair.serialize_pem();
-            let certified = CertifiedIssuer::self_signed(params, key_pair)
-                .map_err(|e| ProxyError::Tls(format!("CA self-sign failed: {e}")))?;
-            let cert_pem = certified.pem();
-
+            let (cert_pem, key_pem) = generate_self_signed_ca()?;
             write_secure_file(&cert_path, cert_pem.as_bytes(), 0o644)?;
-            write_secure_file(&key_path, key_pem.as_bytes(), 0o600)?;
+            write_secure_file(&key_path, key_pem.expose_secret().as_bytes(), 0o600)?;
             (cert_pem, key_pem)
         };
 
         // Build combined CA bundle (system public roots + our local CA) so clients using
         // SSL_CERT_FILE / REQUESTS_CA_BUNDLE trust both passthrough public sites and MITM hosts.
-        let mut combined = String::new();
-        let mut candidate_bundles: Vec<PathBuf> = Vec::new();
-        if let Some(env_ca) = std::env::var_os("SSL_CERT_FILE").map(PathBuf::from)
-            && env_ca != bundle_path
-        {
-            candidate_bundles.push(env_ca);
-        }
-        for sys_bundle in [
-            "/etc/ssl/cert.pem",
-            "/etc/ssl/certs/ca-certificates.crt",
-            "/etc/pki/tls/certs/ca-bundle.crt",
-            "/etc/ssl/ca-bundle.pem",
-            "/etc/ssl/certs/ca-bundle.crt",
-        ] {
-            candidate_bundles.push(PathBuf::from(sys_bundle));
-        }
-        for sys_bundle in candidate_bundles {
-            if let Ok(sys_pem) = fs::read_to_string(&sys_bundle) {
-                combined.push_str(&sys_pem);
-                if !combined.ends_with('\n') {
-                    combined.push('\n');
-                }
-                break;
-            }
-        }
-        combined.push_str(&ca_cert_pem);
-        write_secure_file(&bundle_path, combined.as_bytes(), 0o644)?;
+        let ca_bundle_pem = build_combined_ca_bundle(&ca_cert_pem, Some(&bundle_path));
+        write_secure_file(&bundle_path, ca_bundle_pem.as_bytes(), 0o644)?;
 
         Ok(Self {
             ca_cert_pem,
             ca_key_pem,
+            ca_bundle_pem,
             ca_bundle_path: bundle_path,
+            in_memory: false,
             leaf_cache: RwLock::new(HashMap::new()),
         })
     }
 
+    /// Generates an ephemeral self-signed Certificate Authority strictly in RAM (zero disk writes).
+    /// Private key material is zeroized on drop.
+    pub fn in_memory() -> Result<Self, ProxyError> {
+        let (ca_cert_pem, ca_key_pem) = generate_self_signed_ca()?;
+        let ca_bundle_pem = build_combined_ca_bundle(&ca_cert_pem, None);
+        Ok(Self {
+            ca_cert_pem,
+            ca_key_pem,
+            ca_bundle_pem,
+            ca_bundle_path: PathBuf::new(),
+            in_memory: true,
+            leaf_cache: RwLock::new(HashMap::new()),
+        })
+    }
+
+    pub fn is_in_memory(&self) -> bool {
+        self.in_memory
+    }
+
     pub fn ca_cert_pem(&self) -> &str {
         &self.ca_cert_pem
+    }
+
+    pub fn ca_bundle_pem(&self) -> &str {
+        &self.ca_bundle_pem
     }
 
     pub fn ca_bundle_path(&self) -> &Path {
@@ -243,7 +280,7 @@ impl LocalCa {
             return Ok(cached.clone());
         }
 
-        let ca_key = KeyPair::from_pem(&self.ca_key_pem)
+        let ca_key = KeyPair::from_pem(self.ca_key_pem.expose_secret())
             .map_err(|e| ProxyError::Tls(format!("failed to parse CA key: {e}")))?;
         let issuer = Issuer::from_ca_cert_pem(&self.ca_cert_pem, ca_key)
             .map_err(|e| ProxyError::Tls(format!("failed to parse CA cert: {e}")))?;
@@ -803,5 +840,18 @@ mod tests {
         assert_eq!(blocked.status().as_u16(), 403);
 
         shutdown.cancel();
+    }
+
+    #[test]
+    fn should_generate_ephemeral_ca_and_leaf_config_purely_in_memory() {
+        let ca = LocalCa::in_memory().unwrap();
+        assert!(ca.is_in_memory());
+        assert!(ca.ca_bundle_path().as_os_str().is_empty());
+        assert!(ca.ca_cert_pem().contains("BEGIN CERTIFICATE"));
+        assert!(ca.ca_bundle_pem().contains(ca.ca_cert_pem()));
+
+        let cfg1 = ca.server_config_for_host("api.openai.com:443").unwrap();
+        let cfg2 = ca.server_config_for_host("API.OPENAI.COM").unwrap();
+        assert!(Arc::ptr_eq(&cfg1, &cfg2));
     }
 }
