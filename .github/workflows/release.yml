@@ -85,3 +85,65 @@ jobs:
           gh release create "$TAG" dist/*.tar.gz dist/SHA256SUMS.txt \
             --title "asec ${TAG}" \
             --generate-notes
+
+      - name: Update Homebrew Tap Formula (when HOMEBREW_TAP_TOKEN is configured)
+        env:
+          HOMEBREW_TAP_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN }}
+        run: |
+          set -euo pipefail
+          if [ -z "${HOMEBREW_TAP_TOKEN:-}" ]; then
+            echo "HOMEBREW_TAP_TOKEN not set; skipping automatic kashifrazzaqui/homebrew-tap update."
+            exit 0
+          fi
+          TAG="${GITHUB_REF_NAME}"
+          SHA_MAC_ARM="$(awk -v f="asec-${TAG}-aarch64-apple-darwin.tar.gz" '$2 == f { print $1 }' dist/SHA256SUMS.txt)"
+          SHA_MAC_X64="$(awk -v f="asec-${TAG}-x86_64-apple-darwin.tar.gz" '$2 == f { print $1 }' dist/SHA256SUMS.txt)"
+          SHA_LIN_ARM="$(awk -v f="asec-${TAG}-aarch64-unknown-linux-gnu.tar.gz" '$2 == f { print $1 }' dist/SHA256SUMS.txt)"
+          SHA_LIN_X64="$(awk -v f="asec-${TAG}-x86_64-unknown-linux-gnu.tar.gz" '$2 == f { print $1 }' dist/SHA256SUMS.txt)"
+
+          git clone "https://x-access-token:${HOMEBREW_TAP_TOKEN}@github.com/kashifrazzaqui/homebrew-tap.git" tap
+          cat > tap/Formula/asec.rb <<EOF
+          class Asec < Formula
+            desc "Let AI coding agents use your API keys without ever seeing the raw values"
+            homepage "https://github.com/kashifrazzaqui/asec"
+            license :cannot_represent
+
+            on_macos do
+              if Hardware::CPU.arm?
+                url "https://github.com/kashifrazzaqui/asec/releases/download/${TAG}/asec-${TAG}-aarch64-apple-darwin.tar.gz"
+                sha256 "${SHA_MAC_ARM}"
+              else
+                url "https://github.com/kashifrazzaqui/asec/releases/download/${TAG}/asec-${TAG}-x86_64-apple-darwin.tar.gz"
+                sha256 "${SHA_MAC_X64}"
+              end
+            end
+
+            on_linux do
+              if Hardware::CPU.arm? && Hardware::CPU.is_64_bit?
+                url "https://github.com/kashifrazzaqui/asec/releases/download/${TAG}/asec-${TAG}-aarch64-unknown-linux-gnu.tar.gz"
+                sha256 "${SHA_LIN_ARM}"
+              elsif Hardware::CPU.intel? && Hardware::CPU.is_64_bit?
+                url "https://github.com/kashifrazzaqui/asec/releases/download/${TAG}/asec-${TAG}-x86_64-unknown-linux-gnu.tar.gz"
+                sha256 "${SHA_LIN_X64}"
+              end
+            end
+
+            def install
+              bin.install "asec"
+              bin.install "agent-secrets"
+            end
+
+            test do
+              assert_match "asec", shell_output("#{bin}/asec --version")
+              assert_match "asec", shell_output("#{bin}/agent-secrets --version")
+            end
+          end
+          EOF
+          cd tap
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add Formula/asec.rb
+          if ! git diff --cached --quiet; then
+            git commit -m "asec ${TAG}"
+            git push origin HEAD:main
+          fi

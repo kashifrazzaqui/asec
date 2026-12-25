@@ -484,10 +484,7 @@ fn entry_matches_filter(entry: &AuditEntry, filter: &AuditFilter) -> bool {
     {
         return false;
     }
-    if filter.denied_only && entry.decision != AuditDecision::Deny {
-        return false;
-    }
-    true
+    !(filter.denied_only && entry.decision != AuditDecision::Deny)
 }
 
 fn compute_entry_hash(entry: &AuditEntry) -> String {

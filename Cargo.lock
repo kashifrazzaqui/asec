@@ -99,7 +99,7 @@ checksum = "2cb931c189b85683d69a5cfad41d4d418671e1ac413dd209f3f2fc31e3cfd902"
 
 [[package]]
 name = "asec"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "axum",
@@ -2024,7 +2024,7 @@ dependencies = [
 
 [[package]]
 name = "secrets-audit"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "chrono",
  "hex",
@@ -2038,7 +2038,7 @@ dependencies = [
 
 [[package]]
 name = "secrets-daemon"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -2081,7 +2081,7 @@ dependencies = [
 
 [[package]]
 name = "secrets-mcp"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -2100,7 +2100,7 @@ dependencies = [
 
 [[package]]
 name = "secrets-policy"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "glob",
  "schemars",
@@ -2110,7 +2110,7 @@ dependencies = [
 
 [[package]]
 name = "secrets-proxy"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "axum",
  "base64",
@@ -2150,7 +2150,7 @@ dependencies = [
 
 [[package]]
 name = "secrets-registry"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "chrono",
  "hex",
@@ -2167,7 +2167,7 @@ dependencies = [
 
 [[package]]
 name = "secrets-scrubber"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "base64",
  "hex",
@@ -2181,7 +2181,7 @@ dependencies = [
 
 [[package]]
 name = "secrets-store"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "hex",
  "notify",
